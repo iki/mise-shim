@@ -6,6 +6,12 @@ Fully usable prove-of-concept, ready for use in local dev env
 
 Based on [@daief](https://github.com/daief) solution for [node shim issues](https://github.com/jdx/mise/discussions/4773#discussioncomment-13304766)
 
+> Note: Windows binary shim `mise-shim.exe` is now part of mise since [jdx/mise#8045](https://github.com/jdx/mise/pull/8045) released in [v2026.2.7: Windows Gets Real](https://github.com/jdx/mise/releases/tag/v2026.2.7)
+>
+> As of v2026.2.8, mise doesn't yet download/update `mise-shim.exe` as a part of `mise self-update`, so you can download the [latest release](https://github.com/jdx/mise/releases/latest) windows zip manually and place the shim next to `mise.exe`.
+>
+> - Also, if you used chocolatey to install mise, put the shim in `%ProgramData%\chocolatey\lib\mise\<arch>` instead of `%ProgramData%\chocolatey\bin`. However, it's better to [install mise](https://mise.jdx.dev/getting-started.html) using `winget install jdx.mise` instead, as it uses symlinks and avoids double shim on each tool execution.
+
 ## Content<!-- omit in toc -->
 
 - [Purpose](#purpose)
