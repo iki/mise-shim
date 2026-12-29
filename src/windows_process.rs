@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
@@ -36,6 +37,12 @@ struct StartupInfoW {
     h_std_input: Handle,
     h_std_output: Handle,
     h_std_error: Handle,
+}
+
+#[repr(C)]
+struct StartupInfoExW {
+    startup: StartupInfoW,
+    attributes: *mut c_void,
 }
 
 #[repr(C)]
@@ -78,8 +85,32 @@ unsafe extern "system" {
         handler: Option<unsafe extern "system" fn(u32) -> i32>,
         add: i32,
     ) -> i32;
-    #[link_name = "SetHandleInformation"]
-    fn set_handle_information(object: Handle, mask: u32, flags: u32) -> i32;
+    #[link_name = "GetCurrentProcess"]
+    fn get_current_process() -> Handle;
+    #[link_name = "DuplicateHandle"]
+    fn duplicate_handle(
+        source: Handle,
+        handle: Handle,
+        target: Handle,
+        duplicate: *mut Handle,
+        access: u32,
+        inherit: i32,
+        options: u32,
+    ) -> i32;
+    #[link_name = "InitializeProcThreadAttributeList"]
+    fn init_attributes(list: *mut c_void, count: u32, flags: u32, size: *mut usize) -> i32;
+    #[link_name = "UpdateProcThreadAttribute"]
+    fn update_attribute(
+        list: *mut c_void,
+        flags: u32,
+        attribute: usize,
+        value: *mut c_void,
+        size: usize,
+        old: *mut c_void,
+        returned: *mut usize,
+    ) -> i32;
+    #[link_name = "DeleteProcThreadAttributeList"]
+    fn delete_attributes(list: *mut c_void);
     #[link_name = "GetExitCodeProcess"]
     fn get_exit_code_process(process: Handle, exit_code: *mut u32) -> i32;
     #[link_name = "GetStartupInfoW"]
@@ -138,19 +169,98 @@ fn claims_ctrl_event(ctrl_type: u32) -> bool {
     matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT)
 }
 
-/// Stop this process's own standard handles from being inherited by the child it starts next, so
-/// the tool does not receive the caller's pipe a second time and pass it to a process it detaches
-/// (#15582). `Command` duplicates the standard streams for the child, so the child keeps them.
-pub(super) fn disinherit_std_handles() {
-    const HANDLE_FLAG_INHERIT: u32 = 1;
-    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE and STD_ERROR_HANDLE: -10, -11, -12 as a DWORD.
-    for id in [-10_i32, -11, -12] {
-        unsafe {
-            let handle = get_std_handle(id as u32);
-            if !handle.is_null() && handle as isize != -1 {
-                set_handle_information(handle, HANDLE_FLAG_INHERIT, 0);
-            }
+// Pass one inheritable duplicate per stream to ordinary children. In
+// particular, letting a second copy of the original pipe escape can keep
+// readers waiting forever when the tool starts a detached process (#15582).
+fn duplicate_stream(id: i32) -> io::Result<Option<OwnedHandle>> {
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
+    // SAFETY: the originals belong to the process. DuplicateHandle writes
+    // an independently owned, inheritable handle on success.
+    unsafe {
+        let handle = get_std_handle(id as u32);
+        if handle.is_null() || handle as isize == -1 {
+            return Ok(None);
         }
+        let process = get_current_process();
+        let mut copy = ptr::null_mut();
+        if duplicate_handle(
+            process,
+            handle,
+            process,
+            &mut copy,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(OwnedHandle::from_raw_handle(copy)))
+    }
+}
+
+// The attribute list borrows the raw handle array until CreateProcessW
+// returns. Allocate pointer-aligned storage and release the list before it.
+fn with_streams<T>(
+    spawn: impl FnOnce(&StartupInfoExW, bool, u32) -> io::Result<T>,
+) -> io::Result<T> {
+    const STARTF_USESTDHANDLES: u32 = 0x100;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x80000;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x20002;
+
+    let streams = [
+        duplicate_stream(-10)?,
+        duplicate_stream(-11)?,
+        duplicate_stream(-12)?,
+    ];
+    let raw = streams.each_ref().map(|stream| {
+        stream
+            .as_ref()
+            .map_or(ptr::null_mut(), AsRawHandle::as_raw_handle)
+    });
+    let mut handles: Vec<_> = raw.into_iter().filter(|h| !h.is_null()).collect();
+    // SAFETY: zero is valid for all fields. The extended structure starts
+    // with STARTUPINFOW, and every handle and buffer stays live through spawn.
+    unsafe {
+        let mut info: StartupInfoExW = std::mem::zeroed();
+        info.startup.dw_flags = STARTF_USESTDHANDLES;
+        [
+            info.startup.h_std_input,
+            info.startup.h_std_output,
+            info.startup.h_std_error,
+        ] = raw;
+        if handles.is_empty() {
+            info.startup.cb = size_of::<StartupInfoW>() as u32;
+            return spawn(&info, false, 0);
+        }
+
+        let mut bytes = 0;
+        init_attributes(ptr::null_mut(), 1, 0, &mut bytes);
+        if bytes == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        info.startup.cb = size_of::<StartupInfoExW>() as u32;
+        info.attributes = buffer.as_mut_ptr().cast();
+        if init_attributes(info.attributes, 1, 0, &mut bytes) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let result = if update_attribute(
+            info.attributes,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            handles.as_mut_ptr().cast(),
+            std::mem::size_of_val(handles.as_slice()),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ) == 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            spawn(&info, true, EXTENDED_STARTUPINFO_PRESENT)
+        };
+        delete_attributes(info.attributes);
+        result
     }
 }
 
@@ -228,9 +338,9 @@ fn crt_handle_width(table: &[u8], count: usize) -> Option<usize> {
     Some(width)
 }
 
-pub(super) fn status_with_inherited_node_ipc_and_env(
+pub(super) fn status(
     program: &OsStr,
-    args: impl IntoIterator<Item = OsString>,
+    args: &[OsString],
     env_key: &OsStr,
     env_value: &OsStr,
 ) -> io::Result<ExitStatus> {
@@ -240,26 +350,43 @@ pub(super) fn status_with_inherited_node_ipc_and_env(
     let application_name = resolve_application_name(program)?;
     let ipc = inherited_node_ipc();
 
-    unsafe {
-        let mut startup_info: StartupInfoW = std::mem::zeroed();
-        get_startup_info_w(&mut startup_info);
-        let mut process_info: ProcessInformation = std::mem::zeroed();
-        if create_process_w(
-            application_name.as_ptr(),
-            command_line.as_mut_ptr(),
-            ptr::null(),
-            ptr::null(),
-            1,
-            CREATE_UNICODE_ENVIRONMENT,
-            environment.as_mut_ptr().cast(),
-            ptr::null(),
-            &startup_info,
-            &mut process_info,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
+    let mut spawn = |startup: &StartupInfoExW, inherit: bool, flags: u32| {
+        // SAFETY: all string buffers are NUL-terminated, mutable where required
+        // and live throughout the call. The caller owns the startup data.
+        unsafe {
+            let mut pi: ProcessInformation = std::mem::zeroed();
+            if create_process_w(
+                application_name.as_ptr(),
+                command_line.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                i32::from(inherit),
+                CREATE_UNICODE_ENVIRONMENT | flags,
+                environment.as_mut_ptr().cast(),
+                ptr::null(),
+                ptr::from_ref(startup).cast(),
+                &mut pi,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(pi)
         }
+    };
 
+    let process_info = if ipc.is_some() {
+        // libuv's CRT table refers to handles by number, so preserve the
+        // inherited table and handle numbers for this case only.
+        let mut info: StartupInfoExW = unsafe { std::mem::zeroed() };
+        unsafe {
+            get_startup_info_w(&mut info.startup);
+        }
+        spawn(&info, true, 0)?
+    } else {
+        with_streams(spawn)?
+    };
+
+    unsafe {
         // The child now owns a duplicate. Close through the CRT descriptor table, not directly
         // through CloseHandle: FOPEN means the CRT owns this handle and must retire its entry too.
         // A failed close is unexpected after the table validation. Keep waiting for the spawned
@@ -359,45 +486,35 @@ fn wide_nul(value: &OsStr) -> io::Result<Vec<u16>> {
 /// Build a Unicode environment block with one child-only environment override.
 ///
 /// `CreateProcessW` inherits the current environment only when its environment pointer is null.
-/// The shim needs to add `__MISE_SHIM_PATH` without calling `set_var`, which would race with
-/// other threads in this process. Start with `vars_os` (including Windows' `=C:` entries), replace
-/// an existing spelling of the key case-insensitively, and sort as required by `CreateProcessW`.
+/// Preserve Windows drive entries and compare keys using the system's
+/// case-insensitive ordinal order. Encode each key just once for sorting.
 fn environment_block(key: &OsStr, value: &OsStr) -> io::Result<Vec<u16>> {
-    let mut vars: Vec<_> = std::env::vars_os().collect();
-    vars.retain(|(existing, _)| !same_env_key(existing, key));
-    vars.push((key.to_os_string(), value.to_os_string()));
-    vars.sort_by(|(a, _), (b, _)| compare_environment_keys(a, b));
+    let key: Vec<_> = key.encode_wide().collect();
+    let mut vars = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        let name: Vec<_> = name.encode_wide().collect();
+        if compare_environment_keys(&name, &key) != Ordering::Equal {
+            vars.push((name, value));
+        }
+    }
+    vars.push((key, value.to_owned()));
+    vars.sort_unstable_by(|a, b| compare_environment_keys(&a.0, &b.0));
 
     let mut block = Vec::new();
-    for (key, value) in vars {
-        append_wide(&mut block, &key)?;
+    for (name, value) in vars {
+        block.extend_from_slice(&name);
         block.push('=' as u16);
         append_wide(&mut block, &value)?;
         block.push(0);
     }
-    // A Unicode environment block ends with an additional NUL after the last entry.
     block.push(0);
     Ok(block)
 }
 
-fn same_env_key(a: &OsStr, b: &OsStr) -> bool {
-    let a: Vec<_> = a.encode_wide().collect();
-    let b: Vec<_> = b.encode_wide().collect();
-    a.len() == b.len()
-        && unsafe {
-            // The slices remain live for the call, their lengths fit in i32 because Windows
-            // environment strings are bounded, and CompareStringOrdinal is read-only.
-            compare_string_ordinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
-                == CSTR_EQUAL
-        }
-}
-
-fn compare_environment_keys(a: &OsStr, b: &OsStr) -> Ordering {
-    let a: Vec<_> = a.encode_wide().collect();
-    let b: Vec<_> = b.encode_wide().collect();
+fn compare_environment_keys(a: &[u16], b: &[u16]) -> Ordering {
+    // SAFETY: both slices live through the call and Windows environment
+    // strings are bounded to lengths that fit in i32.
     match unsafe {
-        // The slices remain live for the call, their lengths fit in i32 because Windows
-        // environment strings are bounded, and CompareStringOrdinal is read-only.
         compare_string_ordinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
     } {
         CSTR_LESS_THAN => Ordering::Less,
@@ -407,14 +524,14 @@ fn compare_environment_keys(a: &OsStr, b: &OsStr) -> Ordering {
     }
 }
 
-fn command_line(program: &OsStr, args: impl IntoIterator<Item = OsString>) -> io::Result<Vec<u16>> {
+fn command_line(program: &OsStr, args: &[OsString]) -> io::Result<Vec<u16>> {
     let mut command = Vec::new();
     command.push('"' as u16);
     append_wide(&mut command, program)?;
     command.push('"' as u16);
     for arg in args {
         command.push(' ' as u16);
-        append_argument(&mut command, &arg)?;
+        append_argument(&mut command, arg)?;
     }
     Ok(command)
 }

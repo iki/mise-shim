@@ -11,6 +11,13 @@ fn main() {
         return;
     }
     assert!(env::var_os("__MISE_SHIM_PATH").is_none());
+    if env::var_os("PROBE_PIPE").is_some() {
+        use std::io::{self, Write};
+        io::copy(&mut io::stdin(), &mut io::stdout()).unwrap();
+        io::stdout().flush().unwrap();
+        eprint!("probe-stderr");
+        std::process::exit(27);
+    }
     println!("{}", env::var("PATH").unwrap());
     println!("{args:?}");
     println!("{}", exe.display());

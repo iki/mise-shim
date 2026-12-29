@@ -10,9 +10,8 @@ mod inputs;
 mod windows_process;
 
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
-use std::process::Command;
 
 const MISE_SHIM_PATH_ENV: &str = "__MISE_SHIM_PATH";
 /// What `mise x` resolved a shim's tool to; see the tool-shim arm in `run`.
@@ -49,6 +48,27 @@ pub extern "system" fn mise_shim_run() -> i32 {
     }
 }
 
+// Every launch has exactly one child-only environment override. Keep the
+// caller's environment intact if a direct target disappears and we retry.
+fn launch(
+    program: &OsStr,
+    args: &[OsString],
+    key: &OsStr,
+    value: &OsStr,
+) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(windows)]
+    {
+        windows_process::status(program, args, key, value)
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new(program)
+            .args(args)
+            .env(key, value)
+            .status()
+    }
+}
+
 fn run() -> Result<i32, String> {
     let exe = env::current_exe()
         .map_err(|err| format!("mise-shim: failed to determine executable path: {err}"))?;
@@ -67,18 +87,19 @@ fn run() -> Result<i32, String> {
         ));
     }
 
-    let args = env::args_os().skip(1);
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    windows_process::ignore_console_interrupts();
 
     // A task stub's launcher and a tool shim are the same executable under different names, so
     // which one this is has to come from what is beside it. `mise x -- <name>` is the shim's job
     // and stays the default: a tool shim has no sibling stub, and a stub that cannot be read is
     // not a reason to stop running as a shim.
-    let mut command = match task_stub_beside(&exe) {
-        Some(TaskStub { mise_bin, task }) => {
-            let mut command = Command::new(mise_bin);
-            command.arg("run").arg(task);
-            command
-        }
+    let (program, mut mise_args) = match task_stub_beside(&exe) {
+        Some(TaskStub { mise_bin, task }) => (
+            OsString::from(mise_bin),
+            vec![OsString::from("run"), task.into()],
+        ),
         None if is_launcher_name(&tool) => {
             // `mise x -- mise-shim` finds a copy of this executable again (a package manager
             // may put one on PATH), so running it would never reach a real tool.
@@ -102,54 +123,31 @@ fn run() -> Result<i32, String> {
             ));
         }
         None => {
-            if let Some(mut direct) = tool.to_str().and_then(fast::resolve) {
-                // A direct child is the real tool. Give it the caller's environment,
-                // without the shim-recursion marker used by the mise dispatcher.
-                #[cfg(windows)]
-                {
-                    windows_process::ignore_console_interrupts();
-                    windows_process::disinherit_std_handles();
-                }
-                match direct.args(env::args_os().skip(1)).status() {
+            if let Some(direct) = tool.to_str().and_then(fast::resolve) {
+                match launch(
+                    direct.bin.as_os_str(),
+                    &args,
+                    OsStr::new("PATH"),
+                    &direct.path,
+                ) {
                     Ok(status) => return Ok(status.code().unwrap_or(1)),
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(err) => {
-                        return Err(format!(
-                            "mise-shim: {}: {err}",
-                            Path::new(direct.get_program()).display()
-                        ));
-                    }
+                    Err(err) => return Err(format!("mise-shim: {}: {err}", direct.bin.display())),
                 }
             }
-            let mut command = Command::new("mise");
-            command.arg("x").arg("--").arg(&tool);
-            command
+            (
+                OsString::from("mise"),
+                vec![OsString::from("x"), "--".into(), tool],
+            )
         }
     };
-
-    // Keep this in the ordinary child command. The Windows libuv path below creates the process
-    // directly, so it passes this one child-only environment change explicitly rather than
-    // mutating this process's environment.
-    command.env(MISE_SHIM_PATH_ENV, &exe);
-    command.args(args);
-    // Before either spawn below, so an interrupt can never end the shim ahead of its child.
-    #[cfg(windows)]
-    windows_process::ignore_console_interrupts();
-    #[cfg(windows)]
-    let status = if windows_process::has_inherited_node_ipc() {
-        windows_process::status_with_inherited_node_ipc_and_env(
-            command.get_program(),
-            command.get_args().map(|arg| arg.to_os_string()),
-            OsStr::new(MISE_SHIM_PATH_ENV),
-            exe.as_os_str(),
-        )
-    } else {
-        windows_process::disinherit_std_handles();
-        command.status()
-    };
-    #[cfg(not(windows))]
-    let status = command.status();
-
+    mise_args.extend(args);
+    let status = launch(
+        &program,
+        &mise_args,
+        OsStr::new(MISE_SHIM_PATH_ENV),
+        exe.as_os_str(),
+    );
     match status {
         Ok(status) => Ok(status.code().unwrap_or(1)),
         Err(err) => Err(format!(

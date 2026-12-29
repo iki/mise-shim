@@ -9,7 +9,10 @@ if not defined BINROOT (
 )
 pushd "%~dp0" || exit /b 1
 set "MISE_SHIM_DLL=%BINROOT%\mise_shim_core.dll"
-call "%~dp0vc.cmd" cargo build --locked --release --features tiny || goto :failed
+call "%~dp0vc.cmd" cargo build --locked --release --features tiny --bin mise-shim || goto :failed
+:: Build just the DLL last so full LTO can optimize across crates. Leave the
+:: manifest's rlib available for the standalone launcher and the test suite.
+call "%~dp0vc.cmd" cargo rustc --locked --release --features tiny --lib --crate-type cdylib || goto :failed
 copy /b /y "target\release\mise_shim_core.dll" "mise_shim_core.dll" >nul || goto :failed
 copy /b /y "target\release\mise-shim.exe" "mise-shim.exe" >nul || goto :failed
 popd

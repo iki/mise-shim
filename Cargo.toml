@@ -29,7 +29,7 @@ codegen-units = 1 # Better optimization, slower build
 panic = "abort"   # Remove unwind error handling code
 
 [dependencies]
-toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+toml = { version = "1", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
 tempfile = "3"

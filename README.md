@@ -11,7 +11,10 @@ argument quoting and recursive shim detection.
 The installed template is a tiny Rust Windows executable. It loads a single
 `mise_shim_core.dll` into the same process, using an absolute path embedded at
 build time. Windows searches System32 for dependencies. The resolver is shared
-by every copy, including generated task launchers.
+by every copy, including generated task launchers. Windows launches use the
+same CreateProcessW implementation for direct tools, tasks and mise fallback.
+Ordinary children receive only the standard streams. A Node IPC launch keeps
+the inherited libuv descriptor table and its original handle numbers.
 
 1. During `mirs`, the .cmd integration runs `mise bin-paths --json` once with
    project discovery stopped at the invocation directory. It records the
@@ -20,7 +23,11 @@ by every copy, including generated task launchers.
    release number can use a `{version}` placeholder. This inventory contains
    no environment values or per-directory version decisions.
 2. On each launch the resolver reads the current config files and environment.
-   It checks system, global and ancestor config files, the selected
+   Missing optional directories eliminate all candidate files beneath them for
+   this invocation. Each TOML document is parsed once into a borrowed table.
+   The resolver applies it before reading the next file, keeping the winning
+   version and discovery settings. It checks system, global and ancestor
+   config files, the selected
    `MISE_ENV` profiles, local overrides and `MISE_<TOOL>_VERSION`. It understands
    `.tool-versions` and numeric Node version files when enabled. The installation
    root follows `MISE_INSTALLS_DIR`, `MISE_DATA_DIR` and the Windows data default.
@@ -73,9 +80,28 @@ build.cmd
 `build.cmd` needs the absolute destination directory in `BINROOT`. It creates
 `mise-shim.exe` and `mise_shim_core.dll` in the repository root. Keep the two
 files together when deploying. The DLL must remain at its compiled path.
+The final Cargo invocation builds just the `cdylib` so full link-time
+optimization can eliminate unused code across crates. The standalone build
+and tests still use the `rlib`.
 Rebuild when moving BINROOT. For a larger standalone build use
 `vc.cmd cargo build --locked --release` without the tiny feature. Leave the
 executable uncompressed to preserve its mise markers.
+
+To test the release pair before deploying, use this batch snippet with a
+temporary BINROOT. Set `MISE_SHIM_TEST_NODE` to a real Node executable for
+the optional fork and IPC test. The commands below use the default Node
+install layout under MISE_INSTALLS_DIR.
+
+```cmd
+setlocal
+set "BINROOT=%CD%"
+set "MISE_SHIM_TEST_BINARY=%CD%\mise-shim.exe"
+set "MISE_SHIM_TEST_NODE=%MISE_INSTALLS_DIR%\node\latest\node.exe"
+call build.cmd && call vc.cmd cargo test --locked -- --include-ignored
+endlocal
+```
+
+Rebuild for the intended BINROOT before copying the pair elsewhere.
 
 ## Install in the .cmd environment
 

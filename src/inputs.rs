@@ -4,7 +4,7 @@
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use toml::{Table, Value};
+use toml::de::{DeTable as Table, DeValue as Value};
 
 pub(crate) fn path(name: &str) -> Option<PathBuf> {
     env::var_os(name)
@@ -36,12 +36,13 @@ pub(crate) fn single_part(s: &str) -> bool {
 
 fn read(file: &Path) -> Option<Option<String>> {
     match fs::metadata(file) {
-        Ok(meta) if meta.is_file() && meta.len() <= 4 * 1024 * 1024 => Some(Some(
-            fs::read_to_string(file)
-                .ok()?
-                .trim_start_matches('\u{feff}')
-                .to_owned(),
-        )),
+        Ok(meta) if meta.is_file() && meta.len() <= 4 * 1024 * 1024 => {
+            let mut text = fs::read_to_string(file).ok()?;
+            if text.starts_with('\u{feff}') {
+                text.remove(0);
+            }
+            Some(Some(text))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
         _ => None,
     }
@@ -57,9 +58,32 @@ fn inside(file: &Path, root: &Path) -> bool {
     file.starts_with(parent)
 }
 
-#[derive(Default)]
-struct Layers {
-    files: Vec<(Table, bool)>,
+// DeTable borrows the input. Check numeric bounds that the former Serde
+// conversion checked, even for values outside the selected tool's settings.
+fn parse(text: &str) -> Option<Table<'_>> {
+    fn valid(value: &Value<'_>) -> bool {
+        match value {
+            Value::Table(t) => t.values().all(|v| valid(v.get_ref())),
+            Value::Array(a) => a.iter().all(|v| valid(v.get_ref())),
+            Value::Integer(n) => i64::from_str_radix(n.as_str(), n.radix()).is_ok(),
+            Value::Float(n) => n
+                .as_str()
+                .parse::<f64>()
+                .is_ok_and(|f| !f.is_infinite() || n.as_str().contains("inf")),
+            _ => true,
+        }
+    }
+    let table = Table::parse(text).ok()?.into_inner();
+    table.values().all(|v| valid(v.get_ref())).then_some(table)
+}
+
+// Apply each document while its input is alive. Only the winning tool and
+// version, trust roots and discovery settings survive to the next layer.
+struct Layers<'a> {
+    name: &'a str,
+    package: &'a str,
+    root: &'a Path,
+    selected: Option<(&'a str, String)>,
     trusted: Vec<PathBuf>,
     globals: Vec<PathBuf>,
     envs: Vec<String>,
@@ -67,7 +91,21 @@ struct Layers {
     auto_env: bool,
 }
 
-impl Layers {
+impl<'a> Layers<'a> {
+    fn new(name: &'a str, package: &'a str, root: &'a Path) -> Self {
+        Self {
+            name,
+            package,
+            root,
+            selected: None,
+            trusted: Vec::new(),
+            globals: Vec::new(),
+            envs: Vec::new(),
+            node_files: false,
+            auto_env: false,
+        }
+    }
+
     fn trusted(&self, file: &Path) -> bool {
         self.trusted.iter().any(|root| inside(file, root))
     }
@@ -83,11 +121,11 @@ impl Layers {
         if !global && !self.trusted(&real) {
             return None;
         }
-        let data = text.parse::<Table>().ok()?;
+        let data = parse(&text)?;
         if global {
             self.globals.push(real)
         }
-        if let Some(settings) = data.get("settings").and_then(Value::as_table) {
+        if let Some(settings) = data.get("settings").and_then(|v| v.get_ref().as_table()) {
             for key in [
                 "disable_tools",
                 "enable_tools",
@@ -106,19 +144,22 @@ impl Layers {
                 }
             }
             if global && let Some(paths) = settings.get("trusted_config_paths") {
-                for p in paths.as_array()? {
-                    self.trusted.push(PathBuf::from(p.as_str()?));
+                for p in paths.get_ref().as_array()? {
+                    self.trusted.push(PathBuf::from(p.get_ref().as_str()?));
                 }
             }
             if let Some(tools) = settings.get("idiomatic_version_file_enable_tools") {
-                self.node_files |= tools.as_array()?.iter().any(|v| v.as_str() == Some("node"));
+                self.node_files |= tools
+                    .get_ref()
+                    .as_array()?
+                    .iter()
+                    .any(|v| v.get_ref().as_str() == Some("node"));
             }
             if let Some(auto) = settings.get("auto_env") {
-                self.auto_env = auto.as_bool()?;
+                self.auto_env = auto.get_ref().as_bool()?;
             }
         }
-        self.files.push((data, global));
-        Some(())
+        self.apply(&data, global)
     }
 
     fn versions(&mut self, file: &Path, global: bool) -> Option<()> {
@@ -128,17 +169,27 @@ impl Layers {
         if !global && !self.trusted(&file.canonicalize().ok()?) {
             return None;
         }
-        let mut tools = Table::new();
+        let mut by_package = None;
+        let mut by_name = None;
         for line in text.lines() {
             let mut fields = line.split('#').next()?.split_whitespace();
-            let Some(name) = fields.next() else { continue };
+            let Some(key) = fields.next() else { continue };
+            if !matches_tool(key, self.name) && !matches_tool(key, self.package) {
+                continue;
+            }
             let version = fields.collect::<Vec<_>>().join(" ");
-            tools.insert(name.to_owned(), Value::String(version));
+            if !plain_version(&version) {
+                return None;
+            }
+            if key == self.name {
+                by_name = Some((self.name, version));
+            } else if key == self.package {
+                by_package = Some((self.package, version));
+            }
         }
-        self.files.push((
-            Table::from_iter([("tools".into(), Value::Table(tools))]),
-            global,
-        ));
+        if let Some(selected) = by_name.or(by_package) {
+            self.selected = Some(selected);
+        }
         Some(())
     }
 
@@ -159,11 +210,22 @@ impl Layers {
             }
             stems.extend(["config", "mise"]);
         } else {
-            for folder in [".config/mise", ".mise", "mise"] {
-                if dir.join(folder).join("conf.d").try_exists().ok()? {
-                    return None;
+            // A missing optional directory rules out all of its config,
+            // profile and lock files. Probe again on each invocation. Keep
+            // the same stem order within every suffix and delegate on errors.
+            if dir.join(".config").try_exists().ok()? {
+                if config_dir(&dir.join(".config/mise"))? {
+                    stems.extend([".config/mise/config", ".config/mise/mise"]);
                 }
+                stems.push(".config/mise");
             }
+            if config_dir(&dir.join(".mise"))? {
+                stems.push(".mise/config");
+            }
+            if config_dir(&dir.join("mise"))? {
+                stems.push("mise/config");
+            }
+            stems.extend(["mise", ".mise"]);
             // Idiomatic files have lower precedence than .tool-versions and TOML.
             if self.node_files {
                 for name in [".nvmrc", ".node-version"] {
@@ -172,25 +234,13 @@ impl Layers {
                         if !version.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
                             return None;
                         }
-                        let tools =
-                            Table::from_iter([("node".into(), Value::String(version.into()))]);
-                        self.files.push((
-                            Table::from_iter([("tools".into(), Value::Table(tools))]),
-                            false,
-                        ));
+                        if self.name == "node" || self.package == "node" {
+                            self.selected = Some(("node", version.to_owned()));
+                        }
                     }
                 }
             }
             self.versions(&dir.join(".tool-versions"), false)?;
-            stems.extend([
-                ".config/mise/config",
-                ".config/mise/mise",
-                ".config/mise",
-                ".mise/config",
-                "mise/config",
-                "mise",
-                ".mise",
-            ]);
         }
         let mut suffixes = vec![String::new()];
         suffixes.extend(self.envs.iter().map(|s| format!(".{s}")));
@@ -208,7 +258,7 @@ impl Layers {
         Some(())
     }
 
-    fn load(cwd: &Path) -> Option<Self> {
+    fn load(cwd: &Path, name: &'a str, package: &'a str, root: &'a Path) -> Option<Self> {
         for key in [
             "MISE_NO_CONFIG",
             "MISE_OVERRIDE_CONFIG_FILENAMES",
@@ -244,7 +294,7 @@ impl Layers {
         let system = path("MISE_SYSTEM_CONFIG_DIR")
             .or_else(|| path("MISE_SYSTEM_DIR"))
             .unwrap_or_else(|| cwd.ancestors().last().unwrap_or(cwd).join("etc/mise"));
-        let mut layers = Self::default();
+        let mut layers = Self::new(name, package, root);
         if let Some(trust) = env::var_os("MISE_TRUSTED_CONFIG_PATHS") {
             layers.trusted.extend(env::split_paths(&trust));
         }
@@ -306,64 +356,75 @@ impl Layers {
         Some(layers)
     }
 
-    fn selection(&self, name: &str, package: &str, root: &Path) -> Option<(String, String)> {
-        let mut selected = None;
-        for (table, global) in &self.files {
-            if !simple_config(table, name, *global) || !simple_config(table, package, *global) {
+    fn apply(&mut self, table: &Table<'_>, global: bool) -> Option<()> {
+        if !simple_config(table, self.name, global)
+            || (self.name != self.package && !simple_config(table, self.package, global))
+        {
+            return None;
+        }
+        let Some(tools) = table.get("tools").and_then(|v| v.get_ref().as_table()) else {
+            return Some(());
+        };
+        for key in [self.package, self.name] {
+            let Some(spec) = tools.get(key) else { continue };
+            let spec = spec.get_ref();
+            if let Some(os) = spec.get("os")
+                && !os
+                    .get_ref()
+                    .as_array()?
+                    .iter()
+                    .any(|s| s.get_ref().as_str() == Some("windows"))
+            {
                 return None;
             }
-            let Some(tools) = table.get("tools").and_then(Value::as_table) else {
-                continue;
-            };
-            for key in [package, name] {
-                let Some(spec) = tools.get(key) else { continue };
-                if let Some(os) = spec.get("os")
-                    && !os.as_array()?.iter().any(|s| s.as_str() == Some("windows"))
+            if let Some(alias) = table.get("tool_alias").and_then(|t| t.get_ref().get(key)) {
+                let text = read(&self.root.join(key).join(".mise.backend.toml"))??;
+                let meta = parse(&text)?;
+                if !alias
+                    .get_ref()
+                    .as_str()?
+                    .eq_ignore_ascii_case(meta.get("full")?.get_ref().as_str()?)
                 {
                     return None;
                 }
-                if let Some(alias) = table.get("tool_alias").and_then(|t| t.get(key)) {
-                    let meta = read(&root.join(key).join(".mise.backend.toml"))??
-                        .parse::<Table>()
-                        .ok()?;
-                    if !alias
-                        .as_str()?
-                        .eq_ignore_ascii_case(meta.get("full")?.as_str()?)
-                    {
-                        return None;
-                    }
-                }
-                if let Some(opts) = spec.as_table() {
-                    for opt in [
-                        "path",
-                        "exec",
-                        "env",
-                        "virtualenv",
-                        "prefix",
-                        "install_env",
-                        "source",
-                    ] {
-                        if opts.contains_key(opt) {
-                            return None;
-                        }
-                    }
-                    if !global
-                        && ["bin", "filter_bins", "platforms", "rename_exe"]
-                            .iter()
-                            .any(|k| opts.contains_key(*k))
-                    {
-                        return None;
-                    }
-                }
-                let version = spec.as_str().or_else(|| spec.get("version")?.as_str())?;
-                selected = Some((key.to_owned(), version.to_owned()));
             }
+            if let Some(opts) = spec.as_table() {
+                for opt in [
+                    "path",
+                    "exec",
+                    "env",
+                    "virtualenv",
+                    "prefix",
+                    "install_env",
+                    "source",
+                ] {
+                    if opts.contains_key(opt) {
+                        return None;
+                    }
+                }
+                if !global
+                    && ["bin", "filter_bins", "platforms", "rename_exe"]
+                        .iter()
+                        .any(|k| opts.contains_key(*k))
+                {
+                    return None;
+                }
+            }
+            self.selected = Some((key, tool_version(spec)?.to_owned()));
         }
-        let mut provider = selected
-            .as_ref()
-            .map(|(key, _)| key.as_str())
-            .unwrap_or(package);
-        let mut version = selected.as_ref().map(|(_, v)| v.clone());
+        Some(())
+    }
+
+    fn selection(self) -> Option<(String, String)> {
+        let Self {
+            name,
+            package,
+            root,
+            selected,
+            ..
+        } = self;
+        let mut provider = selected.as_ref().map(|(key, _)| *key).unwrap_or(package);
+        let mut version = selected.map(|(_, v)| v);
         for key in [package, name] {
             let var = format!(
                 "MISE_{}_VERSION",
@@ -404,7 +465,32 @@ impl Layers {
         Some((provider.to_owned(), v))
     }
 }
-fn simple_config(table: &toml::Table, tool: &str, global: bool) -> bool {
+
+fn config_dir(dir: &Path) -> Option<bool> {
+    let exists = dir.try_exists().ok()?;
+    if exists && dir.join("conf.d").try_exists().ok()? {
+        return None;
+    }
+    Some(exists)
+}
+
+fn matches_tool(key: &str, tool: &str) -> bool {
+    key == tool
+        || key
+            .strip_suffix(tool)
+            .is_some_and(|s| s.ends_with(['/', ':']))
+}
+
+fn plain_version(version: &str) -> bool {
+    !version.contains("{{") && !version.contains("{%") && !version.contains(':')
+}
+
+fn tool_version<'a>(spec: &'a Value<'_>) -> Option<&'a str> {
+    spec.as_str()
+        .or_else(|| spec.get("version")?.get_ref().as_str())
+}
+
+fn simple_config(table: &Table<'_>, tool: &str, global: bool) -> bool {
     let prefix = format!("{}_", tool.to_ascii_uppercase().replace('-', "_"));
     for key in [
         "wrappers",
@@ -423,33 +509,27 @@ fn simple_config(table: &toml::Table, tool: &str, global: bool) -> bool {
         }
     }
     if let Some(env) = table.get("env") {
-        let Some(vars) = env.as_table() else {
+        let Some(vars) = env.get_ref().as_table() else {
             return false;
         };
-        for name in vars.keys() {
+        for (key, value) in vars {
+            let name = key.get_ref().as_ref();
             let upper = name.to_ascii_uppercase();
             if upper == "PATH"
                 || upper.starts_with("MISE_")
                 || upper.starts_with(&prefix)
                 || name.eq_ignore_ascii_case(tool)
-                || (name == "_" && (!global || vars[name].get("path").is_some()))
+                || (name == "_" && (!global || value.get_ref().get("path").is_some()))
             {
                 return false;
             }
         }
     }
-    if let Some(tools) = table.get("tools").and_then(toml::Value::as_table) {
+    if let Some(tools) = table.get("tools").and_then(|v| v.get_ref().as_table()) {
         for (name, spec) in tools {
-            if name == tool
-                || name.ends_with(&format!("/{tool}"))
-                || name.ends_with(&format!(":{tool}"))
-            {
-                let Some(version) = spec.as_str().or_else(|| spec.get("version")?.as_str()) else {
-                    return false;
-                };
-                if version.contains("{{")
-                    || version.contains("{%")
-                    || version.contains(':')
+            if matches_tool(name.get_ref(), tool) {
+                let spec = spec.get_ref();
+                if !tool_version(spec).is_some_and(plain_version)
                     || spec.get("env").is_some()
                     || spec.get("exec").is_some()
                 {
@@ -524,8 +604,8 @@ pub(crate) fn resolve(name: &str, root: &Path) -> Option<PathBuf> {
         return None;
     }
     let (package, template) = inventory(name, root)?;
-    let layers = Layers::load(&env::current_dir().ok()?)?;
-    let (provider, version) = layers.selection(name, &package, root)?;
+    let layers = Layers::load(&env::current_dir().ok()?, name, &package, root)?;
+    let (provider, version) = layers.selection()?;
     let dir = root.join(&provider).join(&version);
     let rel = if provider == package {
         template.as_deref()
@@ -539,6 +619,93 @@ pub(crate) fn resolve(name: &str, root: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     #[test]
+    fn borrowed_toml_checks_nested_values_and_applies_quoted_keys() {
+        let table = parse(
+            r#"
+            metadata = [0x2a, 0.125, -inf, 2000-01-01, { key = "data" }]
+            [tools]
+            "ripgrep" = { version = "\u0031.5", os = ["windows"] }
+            rg = """2.0"""
+        "#,
+        )
+        .unwrap();
+        let mut layers = Layers::new("rg", "ripgrep", Path::new("."));
+        layers.apply(&table, false).unwrap();
+        assert_eq!(layers.selected, Some(("rg", "2.0".into())));
+        for bad in [
+            "a = [1, { n = 9223372036854775808 }]",
+            "a = [1e9999]",
+            "a = 'unterminated",
+            "x = 1\nx = 2",
+            "tools.rg = '1'\n[tools]\nrg = '2'",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn newly_created_config_directories_follow_profile_and_lock_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let load = || {
+            let mut layers = Layers::new("rg", "ripgrep", dir);
+            layers.trusted.push(dir.to_owned());
+            layers.envs.push("dev".into());
+            layers.dir(dir, false)?;
+            Some(layers.selected.map(|(_, v)| v))
+        };
+        assert_eq!(load(), Some(None));
+        for (n, file) in [
+            ".config/mise/config.toml",
+            ".config/mise/mise.toml",
+            ".config/mise.toml",
+            ".mise/config.toml",
+            "mise/config.toml",
+            "mise.toml",
+            ".mise.toml",
+            ".config/mise/config.dev.toml",
+            "mise.local.toml",
+            ".mise/config.dev.local.toml",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("[tools]\nripgrep = '{n}'\n")).unwrap();
+            assert_eq!(load(), Some(Some(n.to_string())), "{file}");
+        }
+        let lock = dir.join(".config/mise/mise.dev.lock");
+        fs::write(&lock, "").unwrap();
+        assert_eq!(load(), None);
+        fs::remove_file(lock).unwrap();
+        fs::create_dir(dir.join(".mise/conf.d")).unwrap();
+        assert_eq!(load(), None);
+    }
+
+    #[test]
+    fn backend_metadata_and_version_file_precedence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut layers = Layers::new("rg", "ripgrep", root);
+        let table =
+            parse("[tool_alias]\nripgrep='github:owner/repo'\n[tools]\nripgrep='1'").unwrap();
+        fs::create_dir(root.join("ripgrep")).unwrap();
+        let metadata = root.join("ripgrep/.mise.backend.toml");
+        fs::write(&metadata, "full='other'").unwrap();
+        assert!(layers.apply(&table, true).is_none());
+        fs::write(metadata, "full='github:owner/repo'").unwrap();
+        layers.apply(&table, true).unwrap();
+        assert_eq!(layers.selected, Some(("ripgrep", "1".into())));
+        let file = root.join(".tool-versions");
+        fs::write(&file, "rg 2\nripgrep 3\nrg 4 # local\n").unwrap();
+        layers.versions(&file, true).unwrap();
+        assert_eq!(layers.selected, Some(("rg", "4".into())));
+        fs::write(&file, "ripgrep path:../untrusted").unwrap();
+        assert!(layers.versions(&file, true).is_none());
+    }
+
+    #[test]
     fn refuse_dynamic_or_untrusted() {
         for text in [
             "[wrappers.fd]\ncommand='other'",
@@ -547,11 +714,11 @@ mod tests {
             "[env]\n_.path=['bin']",
             "[tools]\nfd='path:abc'",
         ] {
-            assert!(!simple_config(&text.parse().unwrap(), "fd", false));
+            assert!(!simple_config(&parse(text).unwrap(), "fd", false));
         }
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("mise.toml"), "[tools]\nfd='1'").unwrap();
-        let mut layers = Layers::default();
+        let mut layers = Layers::new("fd", "fd", tmp.path());
         assert!(layers.dir(tmp.path(), false).is_none());
         layers.trusted.push(tmp.path().to_owned());
         assert!(layers.dir(tmp.path(), false).is_some());

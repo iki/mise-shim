@@ -4,7 +4,6 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 // Exclusions match both the command and the package providing it. Rustup
 // proxies can be outside the installs tree. Keep the proxies here to skip
@@ -166,7 +165,12 @@ fn child_path(bin: &Path) -> Option<OsString> {
     Some(value)
 }
 
-pub(crate) fn resolve(name: &str) -> Option<Command> {
+pub(crate) struct Direct {
+    pub(crate) bin: PathBuf,
+    pub(crate) path: OsString,
+}
+
+pub(crate) fn resolve(name: &str) -> Option<Direct> {
     let name = name.to_ascii_lowercase();
     let extra = env::var("MISE_SHIM_EXCLUDE").unwrap_or_default();
     if name.starts_with('-') || excluded(&name, &extra) {
@@ -201,9 +205,10 @@ pub(crate) fn resolve(name: &str) -> Option<Command> {
         return None;
     };
     debug("local", &bin);
-    let mut command = Command::new(&bin);
-    command.env("PATH", child_path(&bin)?);
-    Some(command)
+    Some(Direct {
+        path: child_path(&bin)?,
+        bin,
+    })
 }
 
 #[cfg(test)]
