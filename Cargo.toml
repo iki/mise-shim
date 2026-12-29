@@ -1,6 +1,6 @@
 [package]
 name = "mise-shim"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [profile.release]
@@ -11,3 +11,8 @@ codegen-units = 1 # Better optimization, slower build
 panic = "abort"   # Remove unwind error handling code
 
 [dependencies]
+sha2 = "0.10"
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
