@@ -6,55 +6,58 @@ A Windows executable launcher for [mise](https://mise.jdx.dev/). Based on
 The launcher keeps upstream support for task stubs, Node IPC, console interrupts,
 argument quoting and recursive shim detection.
 
-## Fast launches
+## How resolution works
 
-The fast path is on by default for all native tool executables. There is no
-command registry to maintain. On a cache miss the launcher asks
-`mise which <command>` for the installed file. The result identifies the package
-as well as the version, even when the names differ (e.g. `wt` from `worktrunk`).
-Each command has its own cache entry. For a Windows `.mise-bins` copy, the
-launcher follows its validated `.source` record to find the original executable
-and its adjacent DLLs. Only the executable's directory is prepended to the
-child's inherited PATH. The parent shell stays unchanged.
+The installed template is a tiny Rust Windows executable. It loads a single
+`mise_shim_core.dll` into the same process, using an absolute path embedded at
+build time. Windows searches System32 for dependencies. The resolver is shared
+by every copy, including generated task launchers.
 
-### Exclusions
+1. During `mirs`, the .cmd integration runs `mise bin-paths --json` once with
+   project discovery stopped at the invocation directory. It records the
+   installs root, command names, packages and relative executable layouts in
+   `%LOCALAPPDATA%\mise-shim\commands.tsv`. An archive directory containing a
+   release number can use a `{version}` placeholder. This inventory contains
+   no environment values or per-directory version decisions.
+2. On each launch the resolver reads the current config files and environment.
+   It checks system, global and ancestor config files, the selected
+   `MISE_ENV` profiles, local overrides and `MISE_<TOOL>_VERSION`. It understands
+   `.tool-versions` and numeric Node version files when enabled. The installation
+   root follows `MISE_INSTALLS_DIR`, `MISE_DATA_DIR` and the Windows data default.
+3. It resolves installed versions and prefix or latest junctions on disk.
+   A command such as `rg` can come from `ripgrep`. A project can select its own
+   package by command name. The resolver validates the executable and follows
+   Windows `.mise-bins` source records so the child sees its adjacent DLLs.
+   Only the selected executable's directory is prepended to the inherited PATH.
 
-Set `MISE_SHIM_EXCLUDE` in the calling environment to add case-insensitive
-command or package names. Commas and semicolons separate entries, and the
-`.exe` suffix is optional. Changes apply immediately to cached selections.
-For example, the following CMD command delegates `eza` and all commands from
-`worktrunk`, including `wt` and `git-wt`.
+The native path has no per-working-directory cache to prime. The shim never
+runs `mise which`. Re-run `mirs` after adding tools or changing a package's
+binary layout. Straightforward same-name installs can also resolve without an
+inventory entry.
+
+## When mise handles the command
+
+The native path is a subset of mise. It does not evaluate arbitrary templates,
+source shell scripts, inject secrets, run updates or install missing versions.
+A project TOML must be under a trusted path configured globally or through
+`MISE_TRUSTED_CONFIG_PATHS`. Other trust mechanisms are left to mise.
+Unsupported or ambiguous resolutions, including lockfiles, custom discovery,
+wrappers, relevant environment directives and scripts, delegate directly to
+`mise x -- <command>`. Standard dispatch uses mise's own environment and PATH.
+For a command that needs the global shell environment source, add an exclusion.
+
+The [default exclusions](src/fast.rs) cover Rustup proxies, Python, Java, Go,
+mise and common script commands. Use additional command or package names in the
+calling environment. Case, an optional .exe suffix and spaces around separators
+are ignored. For example, in CMD the following setting delegates eza and all
+commands from worktrunk.
 
 ```cmd
 set "MISE_SHIM_EXCLUDE=eza,worktrunk"
 ```
 
-Clear the extra exclusions with `set MISE_SHIM_EXCLUDE=`. The built-in
-[exclusions](src/fast.rs) cover mise, Rust toolchain proxies, Python, Java,
-Go and common script commands including npm, npx and gcloud. Ordinary Node
-launches are eligible. Inherited Node IPC uses the upstream dispatcher.
-
-Direct launches inherit the caller's environment. They skip reapplying mise's
-global environment sources, including secrets, and per-launch updates. Tools
-that rely on those features should use the standard dispatcher. Script entry
-points, wrappers, dynamic versions, tool-specific environment settings,
-unsupported layouts, untrusted or ambiguous lookups and failed validation use the usual `mise x -- <command>` behavior,
-including mise's own environment and PATH handling. A script selection inside
-the installs directory can be cached to avoid repeated `mise which` lookups.
-
-Each process checks its actual working directory. Cache files under
-`%LOCALAPPDATA%\mise-shim\v2` contain a digest and a resolved executable path.
-They expire after 24 hours. Keys account for mise environment variables,
-including `MISE_INSTALLS_DIR`, `MISE_DATA_DIR`, `MISE_CONFIG_DIR`,
-`MISE_GLOBAL_CONFIG_FILE`, `MISE_ENV`, and `MISE_<TOOL>_VERSION`.
-Each launch rechecks common global, system and ancestor config and lock files,
-`.tool-versions`, common idiomatic files, trust directories and installation
-metadata. Cache publication is atomic. Custom discovery rules such as
-`.miserc.toml` and `conf.d` defer to mise.
-
-In CMD, `set MISE_SHIM_DEBUG=1` reports cache activity and
-`set MISE_SHIM_FAST=0` disables the fast path. Clear either variable with
-`set NAME=`. Use `mise which rg` to compare a selection with mise.
+Set `MISE_SHIM_DEBUG=1` for selection diagnostics or `MISE_SHIM_FAST=0` to
+force standard dispatch. Clear a variable with `set NAME=`.
 
 ## Build and test
 
@@ -67,24 +70,22 @@ vc.cmd cargo clippy --locked --all-targets -- -D warnings
 build.cmd
 ```
 
-The build produces `target\release\mise-shim.exe` and `mise-shim.exe` in the
-repo root. Leave the executable uncompressed so mise can read its native-shim
-marker and compatibility version. Update the version tag in `src/main.rs` only
-after checking the launcher contract against a newer mise release.
+`build.cmd` needs the absolute destination directory in `BINROOT`. It creates
+`mise-shim.exe` and `mise_shim_core.dll` in the repository root. Keep the two
+files together when deploying. The DLL must remain at its compiled path.
+Rebuild when moving BINROOT. For a larger standalone build use
+`vc.cmd cargo build --locked --release` without the tiny feature. Leave the
+executable uncompressed to preserve its mise markers.
 
 ## Install in the .cmd environment
 
-```cmd
-copy /b /y mise-shim.exe "%BINROOT%\mise-shim.exe"
-mirs --force
-```
-
-With `windows_shim_mode = "exe"`, `mirs` installs the custom template beside
-the real `mise.exe` and refreshes the generated copies. `mius` reapplies the
-template after self-update. The first replaced template is saved alongside it
-as `mise-shim.exe.original`. To return to the stock launcher, move the custom
-file out of BINROOT, then run `mius` to reinstall the current release.
-The old `reshim.bat` is for legacy .cmd-based shims only.
+Run `install.cmd` to build both files, copy them into BINROOT and invoke
+`mirs --force`. The .cmd helper copies the launcher beside the real `mise.exe`
+and refreshes the inventory. `mius` reapplies the custom template after a mise
+upgrade. The first replaced template is saved as `mise-shim.exe.original`.
+To roll back, move the custom template out of BINROOT and run `mius` to
+reinstall the stock release. Keep the shared DLL until all generated copies
+using it have been replaced. The old `reshim.bat` is for legacy .cmd shims only.
 
 ## License
 

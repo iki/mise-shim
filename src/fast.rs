@@ -1,12 +1,10 @@
-//! Fast dispatch by default for native executables. Only mise decides which version wins.
-use crate::inputs::{self, Inputs};
+//! Native dispatch using the current directory and installed versions.
+use crate::inputs;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 // Exclusions match both the command and the package providing it. Rustup
 // proxies can be outside the installs tree. Keep the proxies here to skip
@@ -64,15 +62,6 @@ fn debug(message: &str, path: &Path) {
     }
 }
 
-fn mise_binary() -> Option<PathBuf> {
-    env::split_paths(&env::var_os("PATH")?)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("mise.exe"))
-        .find(|bin| bin.is_file())
-}
-
-// Keep the exact path reported by mise. A command may come from any package,
-// and different commands from the same package need independent cache keys.
 struct Selection {
     entry: PathBuf,
     provider: PathBuf,
@@ -116,16 +105,9 @@ impl Selection {
         })
     }
 
-    fn digest(&self, state: &Inputs) -> Option<String> {
-        state.selection_digest(&self.provider, &self.entry)
-    }
-
-    fn executable(&self, state: &Inputs, extra: &str) -> Option<PathBuf> {
+    fn executable(&self, extra: &str) -> Option<PathBuf> {
         let package = self.provider.file_name()?.to_str()?;
-        if excluded(package, extra)
-            || !state.supports(package)
-            || !self.entry.extension()?.eq_ignore_ascii_case("exe")
-        {
+        if excluded(package, extra) || !self.entry.extension()?.eq_ignore_ascii_case("exe") {
             return None;
         }
         let install = self.version.canonicalize().ok()?;
@@ -145,7 +127,7 @@ impl Selection {
             return None;
         }
         // Filtered Windows entries are copies. Resolve aliases such as waifu.exe
-        // before reading the original filename's .source record. Recheck on hits.
+        // before reading the original filename's .source record. Recheck on every launch.
         if real
             .parent()?
             .file_name()?
@@ -171,71 +153,6 @@ impl Selection {
         Some(self.entry.clone())
     }
 }
-
-fn cached(state: &Inputs, root: &Path, name: &str) -> Option<Selection> {
-    let meta = fs::symlink_metadata(&state.cache).ok()?;
-    if !meta.is_file()
-        || meta.len() > 131072
-        || meta.modified().ok()?.elapsed().ok()? > Duration::from_secs(86400)
-    {
-        return None;
-    }
-    let data = fs::read_to_string(&state.cache).ok()?;
-    let (digest, path) = data.split_once('\n')?;
-    let selected = Selection::new(root, name, path.into())?;
-    (digest == selected.digest(state)?).then_some(selected)
-}
-
-fn save(state: &Inputs, selected: &Selection) -> std::io::Result<()> {
-    // Each process writes a private file, then publishes one complete record.
-    let digest = selected
-        .digest(state)
-        .ok_or_else(|| std::io::Error::other("installation unavailable"))?;
-    let dir = state.cache.parent().unwrap();
-    fs::create_dir_all(dir)?;
-    let temp = state
-        .cache
-        .with_extension(format!("{}.tmp", std::process::id()));
-    let mut f = fs::File::create_new(&temp)?;
-    let result = write!(f, "{}\n{}", digest, selected.entry.display());
-    drop(f);
-    if let Err(e) = result.and_then(|_| fs::rename(&temp, &state.cache)) {
-        let _ = fs::remove_file(temp);
-        return Err(e);
-    }
-    Ok(())
-}
-
-fn lookup(mise: &Path, root: &Path, name: &str) -> Option<Selection> {
-    // No filters on the resolver: preserve aliases, project trust, environment
-    // overrides, locks and the exact behavior of the installed mise release.
-    let output = Command::new(mise)
-        .args(["which", name])
-        .env("MISE_SHIM_LOOKUP", "1")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    // An unrelated unavailable tool (e.g. a Unix-only dependency) must not
-    // prevent caching. Preserve its diagnostic on the miss. For trust notices,
-    // prompts, errors or unexpected output, defer to the full dispatcher.
-    let stderr = std::str::from_utf8(&output.stderr).ok()?;
-    if !stderr
-        .lines()
-        .all(|line| line.starts_with("mise WARN  No versions found for "))
-    {
-        return None;
-    }
-    if !stderr.is_empty() {
-        eprint!("{stderr}");
-    }
-    let value = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim_end_matches(['\r', '\n']);
-    Selection::new(root, name, value.into())
-}
-
 fn child_path(bin: &Path) -> Option<OsString> {
     let dir = bin.parent()?;
     let inherited = env::var_os("PATH")?;
@@ -273,34 +190,17 @@ pub(crate) fn resolve(name: &str) -> Option<Command> {
         return None;
     }
 
-    let mise = mise_binary()?;
     let root = inputs::installs()?;
-    let Some(state) = inputs::snapshot(&name, &mise, &root).filter(|s| s.supports(&name)) else {
+    let Some(entry) = inputs::resolve(&name, &root) else {
         debug("delegate to mise", Path::new(&name));
         return None;
     };
-    let (selected, event) = if let Some(selected) = cached(&state, &root, &name) {
-        (selected, "hit")
-    } else {
-        debug("miss", Path::new(&name));
-        let selected = lookup(&mise, &root, &name)?;
-        // Do not publish a lookup raced by a project config or install change.
-        let after = inputs::snapshot(&name, &mise, &root)?;
-        if state.digest != after.digest || state.cache != after.cache {
-            return None;
-        }
-        // Retain script and excluded-provider selections too. Subsequent
-        // dispatch goes straight to mise without repeating the extra lookup.
-        if save(&state, &selected).is_err() {
-            debug("cache write failed", &state.cache);
-        }
-        (selected, "resolved")
-    };
-    let Some(bin) = selected.executable(&state, &extra) else {
+    let selected = Selection::new(&root, &name, entry)?;
+    let Some(bin) = selected.executable(&extra) else {
         debug("delegate to mise", &selected.entry);
         return None;
     };
-    debug(event, &bin);
+    debug("local", &bin);
     let mut command = Command::new(&bin);
     command.env("PATH", child_path(&bin)?);
     Some(command)
@@ -324,30 +224,14 @@ mod tests {
     }
 
     #[test]
-    fn different_package_name_and_cache_validation() {
+    fn provider_exclusion_applies_to_arbitrary_commands() {
         let temp = tempdir().unwrap();
-        let root = temp.path();
-        let dir = root.join("custom-provider/1/bin");
-        let bin = dir.join("xyz.exe");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(&bin, "tool").unwrap();
-        let mut state = Inputs::for_test(root.join("key.txt"));
-        let selected = Selection::new(root, "xyz", bin.clone()).unwrap();
-        save(&state, &selected).unwrap();
-        let hit = cached(&state, root, "xyz").unwrap();
-        assert_eq!(hit.executable(&state, ""), Some(bin.clone()));
-        assert!(hit.executable(&state, "CUSTOM-provider").is_none());
-        assert!(cached(&state, root, "other").is_none());
-        state.digest = "second".into();
-        assert!(cached(&state, root, "xyz").is_none());
-        save(&state, &selected).unwrap();
-        assert!(cached(&state, root, "xyz").is_some());
-        fs::write(&bin, "replacement tool").unwrap();
-        assert!(cached(&state, root, "xyz").is_none());
-        fs::remove_file(bin).unwrap();
-        assert!(cached(&state, root, "xyz").is_none());
-        fs::write(&state.cache, "incomplete").unwrap();
-        assert!(cached(&state, root, "xyz").is_none());
+        let entry = temp.path().join("provider/1/bin/arbitrary.exe");
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, "").unwrap();
+        let selection = Selection::new(temp.path(), "arbitrary", entry.clone()).unwrap();
+        assert_eq!(selection.executable(""), Some(entry));
+        assert!(selection.executable("PROVIDER").is_none());
     }
 
     #[test]
@@ -364,7 +248,7 @@ mod tests {
             fs::create_dir_all(bin.parent().unwrap()).unwrap();
             fs::write(&bin, "").unwrap();
             let selected = Selection::new(root, "tool", bin).unwrap();
-            assert!(selected.executable(&Inputs::default(), "").is_none());
+            assert!(selected.executable("").is_none());
         }
     }
 
@@ -401,17 +285,16 @@ mod tests {
             fs::write(file, "").unwrap();
         }
         let selected = Selection::new(temp.path(), "tool", bin).unwrap();
-        let state = Inputs::default();
-        assert!(selected.executable(&state, "").is_none());
+        assert!(selected.executable("").is_none());
         fs::write(&record, "bin/tool.exe\n").unwrap();
-        assert_eq!(selected.executable(&state, ""), Some(source));
+        assert_eq!(selected.executable(""), Some(source));
         for unsafe_path in [
             "../latest/bin/tool.exe",
             "bin/wrong.exe",
             "missing/tool.exe",
         ] {
             fs::write(&record, unsafe_path).unwrap();
-            assert!(selected.executable(&state, "").is_none());
+            assert!(selected.executable("").is_none());
         }
     }
 }

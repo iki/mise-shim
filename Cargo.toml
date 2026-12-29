@@ -1,7 +1,25 @@
 [package]
 name = "mise-shim"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
+
+[[bin]]
+name = "mise-shim"
+path = "src/main.rs"
+# A no_std launcher has a custom PE entry point. Exercise it as a process
+# from tests/dispatch.rs instead of linking a Rust test harness into it.
+test = false
+bench = false
+
+[lib]
+name = "mise_shim_core"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+tiny = []
+
+[profile.dev]
+panic = "abort"
 
 [profile.release]
 strip = true      # Automatically strips symbols
@@ -11,7 +29,6 @@ codegen-units = 1 # Better optimization, slower build
 panic = "abort"   # Remove unwind error handling code
 
 [dependencies]
-sha2 = "0.10"
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
 [dev-dependencies]

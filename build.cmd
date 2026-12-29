@@ -1,9 +1,16 @@
 ::|Usage: build
-::|Build the Windows launcher with Rust and MSVC. Keep mise's embedded markers uncompressed.
+::|Build the small launcher and shared Rust resolver for this BINROOT.
+::|The DLL path is fixed at build time. Run install.cmd to deploy both parts.
 @echo off
 setlocal
+if not defined BINROOT (
+    echo Set BINROOT to the absolute installation directory. 1>&2
+    exit /b 1
+)
 pushd "%~dp0" || exit /b 1
-call "%~dp0vc.cmd" cargo build --locked --release || goto :failed
+set "MISE_SHIM_DLL=%BINROOT%\mise_shim_core.dll"
+call "%~dp0vc.cmd" cargo build --locked --release --features tiny || goto :failed
+copy /b /y "target\release\mise_shim_core.dll" "mise_shim_core.dll" >nul || goto :failed
 copy /b /y "target\release\mise-shim.exe" "mise-shim.exe" >nul || goto :failed
 popd
 exit /b 0

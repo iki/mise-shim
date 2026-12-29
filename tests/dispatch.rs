@@ -1,21 +1,18 @@
 #![cfg(windows)]
-
-use std::fs;
-use std::path::Path;
-use std::process::Command;
+use std::{fs, path::Path, process::Command};
 
 #[test]
-fn actual_launcher_refreshes_and_preserves_args_exit_code_and_only_one_bin_dir() {
+fn launch_with_no_mise_or_cache_and_respect_project_selection() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("test space");
-    let bin = dir.join("installs/ripgrep/1/bin/rg.exe");
     let child = dir.join("project/subdir");
+    let project = child.parent().unwrap();
     let config = dir.join("config.toml");
-    let shim = dir.join("rg.exe");
-    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    let local = dir.join("local");
+    let installs = dir.join("installs");
     fs::create_dir_all(&child).unwrap();
-    // Build a real child process without relying on an installed mise or any network.
-    let probe = dir.join("mise.exe");
+    fs::create_dir_all(local.join("mise-shim")).unwrap();
+    let probe = dir.join("probe.exe");
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     assert!(
         Command::new(rustc)
@@ -25,95 +22,119 @@ fn actual_launcher_refreshes_and_preserves_args_exit_code_and_only_one_bin_dir()
             .unwrap()
             .success()
     );
-    fs::copy(&probe, &bin).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_mise-shim"), &shim).unwrap();
-    fs::write(&config, "[tools]\nripgrep='1'").unwrap();
-
-    let launch = |cwd: &Path, shim: &Path, bin: &Path| {
-        let mut cmd = Command::new(shim);
-        cmd.env_clear()
-            .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
-            .env("USERPROFILE", &dir)
-            .env("LOCALAPPDATA", dir.join("local"))
-            .env("MISE_CEILING_PATHS", tmp.path())
-            .env("MISE_DATA_DIR", &dir)
-            .env("MISE_GLOBAL_CONFIG_FILE", &config)
-            .env("MISE_SYSTEM_CONFIG_DIR", dir.join("system"))
-            .env("MISE_SHIM_DEBUG", "1")
-            .env("PROBE_BINARY", bin)
-            .env("PATH", &dir)
-            .current_dir(cwd)
-            .args(["two words", "", "🚀", "a\"b", "end\\"]);
-        cmd
-    };
-    let invoke = |cwd: &Path| launch(cwd, &shim, &bin);
-    let check = |cmd: &mut Command, event: &str| {
-        let result = cmd.output().unwrap();
-        let log = String::from_utf8_lossy(&result.stderr);
-        assert!(log.contains(&format!("mise-shim: {event}:")), "{log}");
-        assert_eq!(result.status.code(), Some(513), "{log}");
-        let stdout = String::from_utf8(result.stdout).unwrap();
-        let mut lines = stdout.lines();
-        assert_eq!(
-            lines.next().unwrap(),
-            format!("{};{}", bin.parent().unwrap().display(), dir.display())
-        );
-        assert_eq!(
-            lines.next().unwrap(),
-            r#"["two words", "", "🚀", "a\"b", "end\\"]"#
-        );
-    };
-    check(invoke(&dir).env("PROBE_WARN", "yes"), "miss");
-    check(invoke(&dir).env("PROBE_DENY_LOOKUP", "1"), "hit");
-    check(&mut invoke(&child), "miss");
-    check(&mut invoke(&child), "hit");
-    let project = child.parent().unwrap().join("mise.toml");
-    fs::write(&project, "[tools]\nripgrep='latest'").unwrap();
-    check(&mut invoke(&child), "miss");
-    check(&mut invoke(&child), "hit");
-    check(invoke(&child).env("MISE_RIPGREP_VERSION", "1"), "miss");
-    check(invoke(&child).env("MISE_ENV", "stage"), "miss");
-    fs::write(&config, "[tools]\nripgrep='latest'").unwrap();
-    check(&mut invoke(&child), "miss");
-    fs::remove_file(&project).unwrap();
-    check(&mut invoke(&child), "miss");
-
-    // An arbitrary new binary, including one provided by a differently named
-    // package, needs no entry in the launcher. Exclusions apply even on hits.
-    let other_bin = bin.with_file_name("new-cli.exe");
-    let other_shim = shim.with_file_name("new-cli.exe");
-    fs::copy(&probe, &other_bin).unwrap();
-    fs::copy(&shim, &other_shim).unwrap();
-    let other = || launch(&child, &other_shim, &other_bin);
-    check(&mut other(), "miss");
-    check(other().env("PROBE_DENY_LOOKUP", "1"), "hit");
-    for exclude in ["NEW-CLI.exe", "foo, RipGrep"] {
-        let result = other().env("MISE_SHIM_EXCLUDE", exclude).output().unwrap();
-        assert!(
-            String::from_utf8_lossy(&result.stdout)
-                .starts_with(r#"fallback ["x", "--", "new-cli","#)
-        );
-        assert!(!String::from_utf8_lossy(&result.stderr).contains("miss:"));
-    }
-    check(&mut other(), "hit");
-    check(&mut invoke(&child), "hit");
-    fs::write(&config, "[env]\nRIPGREP_CONFIG_PATH='custom'").unwrap();
-    let result = other().output().unwrap();
-    assert!(String::from_utf8_lossy(&result.stdout).starts_with("fallback "));
-
-    let fallback = invoke(&dir).env("MISE_SHIM_FAST", "0").output().unwrap();
-    assert!(String::from_utf8_lossy(&fallback.stdout).starts_with(r#"fallback ["x", "--", "rg","#));
-    let recursive = invoke(&dir)
-        .env("__MISE_SHIM_PATH", &shim)
-        .output()
-        .unwrap();
-    assert!(!recursive.status.success());
-    assert!(String::from_utf8_lossy(&recursive.stderr).contains("recursive"));
-    let bytes = fs::read(&shim).unwrap();
+    let artifact = std::env::var_os("MISE_SHIM_TEST_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_mise-shim").into());
+    let launcher = Path::new(&artifact);
+    let bytes = fs::read(launcher).unwrap();
     for tag in [
         "mise generated native shim v1\n",
         "mise-shim-version:2026.12.21\n",
     ] {
         assert!(bytes.windows(tag.len()).any(|b| b == tag.as_bytes()));
     }
+    let mut index = format!("{}\n", installs.display());
+    for name in ["rg", "new-cli", "node"] {
+        let pkg = if name == "node" { "node" } else { "ripgrep" };
+        fs::copy(launcher, dir.join(format!("{name}.exe"))).unwrap();
+        index.push_str(&format!("{name}\t{pkg}\tbin/{name}.exe\n"));
+        for version in ["1", "2", "3"] {
+            let bin = installs.join(pkg).join(version).join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::copy(&probe, bin.join(format!("{name}.exe"))).unwrap();
+        }
+    }
+    fs::write(local.join("mise-shim/commands.tsv"), index).unwrap();
+    fs::write(
+        &config,
+        "[tools]\nripgrep='1'\nnode='1'\n[settings]\nidiomatic_version_file_enable_tools=['node']",
+    )
+    .unwrap();
+    let run = |cmd: &str, cwd: &Path| {
+        let mut c = Command::new(dir.join(format!("{cmd}.exe")));
+        c.env_clear()
+            .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+            .env("USERPROFILE", &dir)
+            .env("LOCALAPPDATA", &local)
+            .env("MISE_CEILING_PATHS", tmp.path())
+            .env("MISE_DATA_DIR", &dir)
+            .env("MISE_GLOBAL_CONFIG_FILE", &config)
+            .env("MISE_SYSTEM_CONFIG_DIR", dir.join("system"))
+            .env("MISE_TRUSTED_CONFIG_PATHS", &dir)
+            .env("MISE_SHIM_DEBUG", "1")
+            .env("PATH", &dir)
+            .current_dir(cwd)
+            .args(["two words", "", "🚀", "a\"b", "end\\"]);
+        c
+    };
+    let check = |cmd: &mut Command, pkg: &str, version: &str| {
+        let result = cmd.output().unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(log.contains("mise-shim: local:"), "{log}");
+        assert_eq!(result.status.code(), Some(513), "{log}");
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let mut lines = stdout.lines();
+        let bin = installs.join(pkg).join(version).join("bin");
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("{};{}", bin.display(), dir.display())
+        );
+        assert_eq!(
+            lines.next().unwrap(),
+            r#"["two words", "", "🚀", "a\"b", "end\\"]"#
+        );
+        assert!(Path::new(lines.next().unwrap()).starts_with(bin));
+    };
+    // PATH contains no mise.exe until all native selection tests have finished.
+    check(&mut run("rg", &dir), "ripgrep", "1");
+    fs::write(project.join(".tool-versions"), "ripgrep 2\n").unwrap();
+    check(&mut run("new-cli", &child), "ripgrep", "2");
+    fs::write(project.join("mise.toml"), "[tools]\nripgrep={version='3'}").unwrap();
+    check(&mut run("rg", &child), "ripgrep", "3");
+    fs::write(project.join("mise.dev.toml"), "[tools]\nripgrep='2'").unwrap();
+    check(run("rg", &child).env("MISE_ENV", "dev"), "ripgrep", "2");
+    fs::write(project.join(".mise.local.toml"), "[tools]\nripgrep='1'").unwrap();
+    check(run("rg", &child).env("MISE_ENV", "dev"), "ripgrep", "1");
+    check(
+        run("rg", &child).env("MISE_RIPGREP_VERSION", "2"),
+        "ripgrep",
+        "2",
+    );
+    fs::remove_file(project.join(".mise.local.toml")).unwrap();
+    check(&mut run("rg", &child), "ripgrep", "3");
+    fs::write(child.join("mise.toml"), "[tools]\nripgrep='2'").unwrap();
+    check(&mut run("rg", &child), "ripgrep", "2");
+    fs::write(project.join(".nvmrc"), "v2\n").unwrap();
+    check(&mut run("node", &child), "node", "2");
+    fs::write(project.join(".nvmrc"), "3\n").unwrap();
+    check(&mut run("node", &child), "node", "3");
+    check(&mut run("node", &dir), "node", "1");
+    fs::write(&config, "[tools]\nripgrep='3'").unwrap();
+    check(&mut run("rg", &dir), "ripgrep", "3");
+
+    fs::copy(&probe, dir.join("mise.exe")).unwrap();
+    let fallback = |cmd: &mut Command| {
+        let result = cmd.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stdout).starts_with(r#"fallback ["x", "--", "rg","#)
+        );
+    };
+    for exclude in ["RG.exe", "foo, RipGrep"] {
+        fallback(run("rg", &child).env("MISE_SHIM_EXCLUDE", exclude));
+    }
+    fallback(run("rg", &child).env("MISE_SHIM_FAST", "0"));
+    fallback(run("rg", &child).env_remove("MISE_TRUSTED_CONFIG_PATHS"));
+    fallback(run("rg", &child).env("MISE_RIPGREP_VERSION", "missing"));
+    fs::write(project.join("mise.lock"), "").unwrap();
+    fallback(&mut run("rg", &child));
+    let recursive = run("rg", &dir)
+        .env("__MISE_SHIM_PATH", dir.join("rg.exe"))
+        .output()
+        .unwrap();
+    assert!(!recursive.status.success());
+    assert!(String::from_utf8_lossy(&recursive.stderr).contains("recursive"));
 }

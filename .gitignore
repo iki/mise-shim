@@ -1,2 +1,3 @@
 /target
 *.exe
+/mise_shim_core.dll

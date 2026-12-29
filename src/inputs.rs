@@ -1,11 +1,10 @@
-//! Fingerprint resolution inputs, never implement mise's version selection here.
-//! A new config below a cached ancestor matters just as much as an edited file.
-use sha2::{Digest, Sha256};
+//! Resolve the local subset of mise's config hierarchy, lowest precedence first.
+//! No version sorting, network access, templates or shell evaluation. Unknown
+//! semantics must reach the normal dispatcher instead of choosing a default.
 use std::env;
-use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use toml::{Table, Value};
 
 pub(crate) fn path(name: &str) -> Option<PathBuf> {
     env::var_os(name)
@@ -14,189 +13,410 @@ pub(crate) fn path(name: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn installs() -> Option<PathBuf> {
-    path("MISE_INSTALLS_DIR").or_else(|| {
-        path("MISE_DATA_DIR")
-            .or_else(|| {
-                Some(
-                    path("XDG_DATA_HOME")
-                        .or_else(|| path("LOCALAPPDATA"))?
-                        .join("mise"),
-                )
-            })
-            .map(|dir| dir.join("installs"))
-    })
+    path("MISE_INSTALLS_DIR")
+        .or_else(|| {
+            path("MISE_DATA_DIR")
+                .or_else(|| {
+                    Some(
+                        path("XDG_DATA_HOME")
+                            .or_else(|| path("LOCALAPPDATA"))?
+                            .join("mise"),
+                    )
+                })
+                .map(|dir| dir.join("installs"))
+        })
+        .filter(|p| p.is_absolute())
 }
 
-#[derive(Default)]
-struct Fingerprint(Sha256);
-
-impl Fingerprint {
-    fn add(&mut self, value: impl AsRef<OsStr>) {
-        let bytes = value.as_ref().as_encoded_bytes();
-        self.0.update(bytes.len().to_le_bytes());
-        self.0.update(bytes);
-    }
-
-    fn finish(self) -> String {
-        format!("{:x}", self.0.finalize())
-    }
-
-    fn stamp(&mut self, file: &Path) -> Option<()> {
-        self.add(file);
-        if let Some(meta) = metadata(file)? {
-            self.add(meta.len().to_string());
-            self.add(format!("{:?}", meta.modified().ok()?));
-        }
-        Some(())
-    }
+pub(crate) fn single_part(s: &str) -> bool {
+    !s.contains(['/', '\\', ':', '\0'])
+        && !s.ends_with(['.', ' '])
+        && matches!(Path::new(s).components().next(), Some(Component::Normal(_)))
 }
 
-fn metadata(file: &Path) -> Option<Option<fs::Metadata>> {
+fn read(file: &Path) -> Option<Option<String>> {
     match fs::metadata(file) {
-        Ok(meta) => Some(Some(meta)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Some(None),
+        Ok(meta) if meta.is_file() && meta.len() <= 4 * 1024 * 1024 => Some(Some(
+            fs::read_to_string(file)
+                .ok()?
+                .trim_start_matches('\u{feff}')
+                .to_owned(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
         _ => None,
     }
 }
 
+fn inside(file: &Path, root: &Path) -> bool {
+    if !root.is_absolute() {
+        return false;
+    }
+    let Ok(parent) = root.canonicalize() else {
+        return false;
+    };
+    file.starts_with(parent)
+}
+
 #[derive(Default)]
-pub(crate) struct Inputs {
-    pub(crate) cache: PathBuf,
-    pub(crate) digest: String,
-    configs: Vec<(toml::Table, bool)>,
-}
-
-impl Inputs {
-    #[cfg(test)]
-    pub(crate) fn for_test(cache: PathBuf) -> Self {
-        Self {
-            cache,
-            ..Default::default()
-        }
-    }
-
-    pub(crate) fn supports(&self, tool: &str) -> bool {
-        self.configs
-            .iter()
-            .all(|(config, global)| simple_config(config, tool, *global))
-    }
-
-    // A command need not have the same name as its package. Bind the record
-    // to both the exact result from mise and that provider's installation.
-    pub(crate) fn selection_digest(&self, provider: &Path, bin: &Path) -> Option<String> {
-        let mut hash = Fingerprint::default();
-        hash.add(&self.digest);
-        hash.add(bin);
-        for file in [
-            provider,
-            &provider.join(".mise.backend.toml"),
-            &provider.join("latest"),
-            &provider.join("global"),
-            bin,
-        ] {
-            hash.stamp(file)?;
-        }
-        Some(hash.finish())
-    }
-}
-
-struct Discovery {
-    hash: Fingerprint,
-    suffixes: Vec<String>,
-    configs: Vec<(toml::Table, bool)>,
+struct Layers {
+    files: Vec<(Table, bool)>,
+    trusted: Vec<PathBuf>,
     globals: Vec<PathBuf>,
+    envs: Vec<String>,
+    node_files: bool,
+    auto_env: bool,
 }
 
-impl Discovery {
-    fn file(&mut self, file: &Path, config: bool, global: bool) -> Option<()> {
-        let Some(meta) = metadata(file)? else {
+impl Layers {
+    fn trusted(&self, file: &Path) -> bool {
+        self.trusted.iter().any(|root| inside(file, root))
+    }
+
+    fn config(&mut self, file: &Path, global: bool) -> Option<()> {
+        let Some(text) = read(file)? else {
             return Some(());
         };
-        if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
-            return None;
-        }
-        // Follow config symlinks, including a global config linked into a dotfiles repo.
         let real = file.canonicalize().ok()?;
-        self.hash.add(file);
-        self.hash.add(&real);
-        let contents = fs::read(file).ok()?;
-        self.hash.0.update(Sha256::digest(&contents));
-        if config {
-            if global {
-                self.globals.push(real.clone());
-            }
-            let text = std::str::from_utf8(&contents)
-                .ok()?
-                .trim_start_matches('\u{feff}');
-            self.configs
-                .push((text.parse().ok()?, global || self.globals.contains(&real)));
-        }
-        Some(())
-    }
-
-    fn family(&mut self, dir: &Path, stem: &str, global: bool) -> Option<()> {
-        for i in 0..self.suffixes.len() {
-            let name = format!("{stem}{}", self.suffixes[i]);
-            self.file(&dir.join(format!("{name}.toml")), true, global)?;
-            self.file(&dir.join(format!("{name}.lock")), false, global)?;
-        }
-        Some(())
-    }
-
-    fn config_dir(&mut self, dir: &Path, global: bool) -> Option<()> {
-        if metadata(dir)?.is_none() {
+        if self.globals.contains(&real) {
             return Some(());
         }
-        // Fragment directories and custom discovery rules need the complete resolver.
-        if metadata(&dir.join("conf.d"))?.is_some() {
+        if !global && !self.trusted(&real) {
             return None;
         }
-        self.family(dir, "config", global)?;
-        if global || dir.ends_with(".config/mise") {
-            self.family(dir, "mise", global)?;
+        let data = text.parse::<Table>().ok()?;
+        if global {
+            self.globals.push(real)
         }
+        if let Some(settings) = data.get("settings").and_then(Value::as_table) {
+            for key in [
+                "disable_tools",
+                "enable_tools",
+                "lockfile",
+                "locked",
+                "frozen",
+                "paranoid",
+                "ignored_config_paths",
+                "project_tools_only",
+                "idiomatic_version_file_disable_tools",
+                "idiomatic_version_file_disable_files",
+                "override_config_filenames",
+            ] {
+                if settings.contains_key(key) {
+                    return None;
+                }
+            }
+            if global && let Some(paths) = settings.get("trusted_config_paths") {
+                for p in paths.as_array()? {
+                    self.trusted.push(PathBuf::from(p.as_str()?));
+                }
+            }
+            if let Some(tools) = settings.get("idiomatic_version_file_enable_tools") {
+                self.node_files |= tools.as_array()?.iter().any(|v| v.as_str() == Some("node"));
+            }
+            if let Some(auto) = settings.get("auto_env") {
+                self.auto_env = auto.as_bool()?;
+            }
+        }
+        self.files.push((data, global));
         Some(())
     }
 
-    fn global(&mut self, file: Option<PathBuf>, dir: &Path) -> Option<()> {
-        if let Some(file) = file {
-            if !file.is_absolute() {
+    fn versions(&mut self, file: &Path, global: bool) -> Option<()> {
+        let Some(text) = read(file)? else {
+            return Some(());
+        };
+        if !global && !self.trusted(&file.canonicalize().ok()?) {
+            return None;
+        }
+        let mut tools = Table::new();
+        for line in text.lines() {
+            let mut fields = line.split('#').next()?.split_whitespace();
+            let Some(name) = fields.next() else { continue };
+            let version = fields.collect::<Vec<_>>().join(" ");
+            tools.insert(name.to_owned(), Value::String(version));
+        }
+        self.files.push((
+            Table::from_iter([("tools".into(), Value::Table(tools))]),
+            global,
+        ));
+        Some(())
+    }
+
+    fn dir(&mut self, dir: &Path, global: bool) -> Option<()> {
+        if !dir.is_absolute() {
+            return None;
+        }
+        if !dir.try_exists().ok()? {
+            return Some(());
+        }
+        if dir.join(".miserc.toml").try_exists().ok()? {
+            return None;
+        }
+        let mut stems = Vec::new();
+        if global {
+            if dir.join("conf.d").try_exists().ok()? {
                 return None;
             }
-            self.file(&file, true, true)?;
-            self.file(&file.with_extension("lock"), false, true)
+            stems.extend(["config", "mise"]);
         } else {
-            self.config_dir(dir, true)
+            for folder in [".config/mise", ".mise", "mise"] {
+                if dir.join(folder).join("conf.d").try_exists().ok()? {
+                    return None;
+                }
+            }
+            // Idiomatic files have lower precedence than .tool-versions and TOML.
+            if self.node_files {
+                for name in [".nvmrc", ".node-version"] {
+                    if let Some(text) = read(&dir.join(name))? {
+                        let version = text.trim().trim_start_matches('v');
+                        if !version.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+                            return None;
+                        }
+                        let tools =
+                            Table::from_iter([("node".into(), Value::String(version.into()))]);
+                        self.files.push((
+                            Table::from_iter([("tools".into(), Value::Table(tools))]),
+                            false,
+                        ));
+                    }
+                }
+            }
+            self.versions(&dir.join(".tool-versions"), false)?;
+            stems.extend([
+                ".config/mise/config",
+                ".config/mise/mise",
+                ".config/mise",
+                ".mise/config",
+                "mise/config",
+                "mise",
+                ".mise",
+            ]);
         }
-    }
-
-    fn project(&mut self, dir: &Path) -> Option<()> {
-        if metadata(&dir.join(".miserc.toml"))?.is_some() {
-            return None;
-        }
-        for name in [
-            ".tool-versions",
-            ".node-version",
-            ".nvmrc",
-            ".python-version",
-            ".ruby-version",
-        ] {
-            self.file(&dir.join(name), false, false)?;
-        }
-        for stem in ["mise", ".mise", ".config/mise"] {
-            self.family(dir, stem, false)?;
-            self.config_dir(&dir.join(stem), false)?;
+        let mut suffixes = vec![String::new()];
+        suffixes.extend(self.envs.iter().map(|s| format!(".{s}")));
+        suffixes.push(".local".into());
+        suffixes.extend(self.envs.iter().map(|s| format!(".{s}.local")));
+        for suffix in suffixes {
+            for stem in &stems {
+                let base = format!("{stem}{suffix}");
+                if dir.join(format!("{base}.lock")).try_exists().ok()? {
+                    return None;
+                }
+                self.config(&dir.join(format!("{base}.toml")), global)?;
+            }
         }
         Some(())
     }
-}
 
-// These native utilities normally use the caller's environment. Keep wrappers,
-// path edits, dynamic version expressions and tool-specific env in mise's hands.
+    fn load(cwd: &Path) -> Option<Self> {
+        for key in [
+            "MISE_NO_CONFIG",
+            "MISE_OVERRIDE_CONFIG_FILENAMES",
+            "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES",
+            "MISE_DEFAULT_CONFIG_FILENAME",
+            "MISE_DEFAULT_TOOL_VERSIONS_FILENAME",
+            "MISE_ENV_FILE",
+            "MISE_CONFIG_ROOT",
+            "MISE_FROZEN",
+            "MISE_PARANOID",
+            "MISE_IGNORED_CONFIG_PATHS",
+            "MISE_ENABLE_TOOLS",
+            "MISE_DISABLE_TOOLS",
+            "MISE_LOCKED",
+            "MISE_PROJECT_TOOLS_ONLY",
+            "MISE_TOOL_VERSION",
+            "MISE_SAFE",
+            "MISE_GLOBAL_CONFIG_ROOT",
+            "MISE_EXPERIMENTAL_CONFIG_FILENAMES",
+            "MISE_IDIOMATIC_VERSION_FILE_DISABLE_FILES",
+            "MISE_IDIOMATIC_VERSION_FILE_DISABLE_TOOLS",
+        ] {
+            if env::var_os(key).is_some() {
+                return None;
+            }
+        }
+        let home = path("USERPROFILE").or_else(|| path("HOME"))?;
+        let config = path("MISE_CONFIG_DIR").unwrap_or_else(|| {
+            path("XDG_CONFIG_HOME")
+                .unwrap_or_else(|| home.join(".config"))
+                .join("mise")
+        });
+        let system = path("MISE_SYSTEM_CONFIG_DIR")
+            .or_else(|| path("MISE_SYSTEM_DIR"))
+            .unwrap_or_else(|| cwd.ancestors().last().unwrap_or(cwd).join("etc/mise"));
+        let mut layers = Self::default();
+        if let Some(trust) = env::var_os("MISE_TRUSTED_CONFIG_PATHS") {
+            layers.trusted.extend(env::split_paths(&trust));
+        }
+        let profile = env::var("MISE_ENV")
+            .or_else(|_| env::var("MISE_PROFILE"))
+            .or_else(|_| env::var("MISE_ENVIRONMENT"))
+            .unwrap_or_default();
+        for name in profile.split(',').filter(|v| !v.is_empty()) {
+            if !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            {
+                return None;
+            }
+            layers.envs.push(name.into());
+        }
+        if let Some(file) = path("MISE_SYSTEM_CONFIG_FILE") {
+            if !file.is_absolute() || file.with_extension("lock").try_exists().ok()? {
+                return None;
+            }
+            layers.config(&file, true)?;
+        } else {
+            layers.dir(&system, true)?
+        }
+        let custom = path("MISE_GLOBAL_CONFIG_FILE").or_else(|| path("MISE_CONFIG_FILE"));
+        if let Some(file) = &custom {
+            if !file.is_absolute() || file.with_extension("lock").try_exists().ok()? {
+                return None;
+            }
+            layers.config(file, true)?;
+        } else {
+            if !matches!(env::var("MISE_USE_TOML").as_deref(), Ok("1" | "true")) {
+                layers.versions(&home.join(".tool-versions"), true)?;
+            }
+            layers.dir(&config, true)?;
+        }
+        if let Ok(tools) = env::var("MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS") {
+            layers.node_files = tools.split(',').any(|name| name == "node");
+        }
+        let ceilings = env::split_paths(&env::var_os("MISE_CEILING_PATHS").unwrap_or_default())
+            .collect::<Vec<_>>();
+        let dirs = cwd
+            .ancestors()
+            .take_while(|d| !ceilings.iter().any(|c| c == d))
+            .collect::<Vec<_>>();
+        for dir in dirs.into_iter().rev() {
+            layers.dir(dir, false)?
+        }
+        if custom.is_none() {
+            layers.config(&config.join("config.override.toml"), true)?;
+            for e in layers.envs.clone() {
+                layers.config(&config.join(format!("config.{e}.override.toml")), true)?;
+            }
+        }
+        // Platform layers depend on the mise release, .miserc and settings.
+        if layers.auto_env || env::var_os("MISE_AUTO_ENV").is_some() {
+            return None;
+        }
+        Some(layers)
+    }
+
+    fn selection(&self, name: &str, package: &str, root: &Path) -> Option<(String, String)> {
+        let mut selected = None;
+        for (table, global) in &self.files {
+            if !simple_config(table, name, *global) || !simple_config(table, package, *global) {
+                return None;
+            }
+            let Some(tools) = table.get("tools").and_then(Value::as_table) else {
+                continue;
+            };
+            for key in [package, name] {
+                let Some(spec) = tools.get(key) else { continue };
+                if let Some(os) = spec.get("os")
+                    && !os.as_array()?.iter().any(|s| s.as_str() == Some("windows"))
+                {
+                    return None;
+                }
+                if let Some(alias) = table.get("tool_alias").and_then(|t| t.get(key)) {
+                    let meta = read(&root.join(key).join(".mise.backend.toml"))??
+                        .parse::<Table>()
+                        .ok()?;
+                    if !alias
+                        .as_str()?
+                        .eq_ignore_ascii_case(meta.get("full")?.as_str()?)
+                    {
+                        return None;
+                    }
+                }
+                if let Some(opts) = spec.as_table() {
+                    for opt in [
+                        "path",
+                        "exec",
+                        "env",
+                        "virtualenv",
+                        "prefix",
+                        "install_env",
+                        "source",
+                    ] {
+                        if opts.contains_key(opt) {
+                            return None;
+                        }
+                    }
+                    if !global
+                        && ["bin", "filter_bins", "platforms", "rename_exe"]
+                            .iter()
+                            .any(|k| opts.contains_key(*k))
+                    {
+                        return None;
+                    }
+                }
+                let version = spec.as_str().or_else(|| spec.get("version")?.as_str())?;
+                selected = Some((key.to_owned(), version.to_owned()));
+            }
+        }
+        let mut provider = selected
+            .as_ref()
+            .map(|(key, _)| key.as_str())
+            .unwrap_or(package);
+        let mut version = selected.as_ref().map(|(_, v)| v.clone());
+        for key in [package, name] {
+            let var = format!(
+                "MISE_{}_VERSION",
+                key.to_ascii_uppercase().replace('-', "_")
+            );
+            if let Ok(value) = env::var(var) {
+                if key != package && !root.join(key).is_dir() {
+                    return None;
+                }
+                provider = key;
+                version = Some(value);
+            }
+        }
+        if name == "node"
+            && let Ok(v) = env::var("MISE_NODEJS_VERSION")
+        {
+            if env::var_os("MISE_NODE_VERSION").is_some() {
+                return None;
+            }
+            version = Some(v);
+        }
+        let mut v = version?;
+        if v.starts_with('v')
+            && v.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+            && !root.join(provider).join(&v).is_dir()
+        {
+            v.remove(0);
+        }
+        if !single_part(&v)
+            || !v
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-+_".contains(&c))
+            || matches!(v.as_str(), "system" | "global" | "none")
+            || v.starts_with('.')
+        {
+            return None;
+        }
+        Some((provider.to_owned(), v))
+    }
+}
 fn simple_config(table: &toml::Table, tool: &str, global: bool) -> bool {
     let prefix = format!("{}_", tool.to_ascii_uppercase().replace('-', "_"));
     for key in [
-        "wrappers", "hooks", "include", "includes", "env_file", "env_path", "env_sets", "secrets",
+        "wrappers",
+        "hooks",
+        "include",
+        "includes",
+        "env_file",
+        "env_path",
+        "env_sets",
+        "secrets",
+        "alias",
+        "plugins_override",
     ] {
         if table.contains_key(key) {
             return false;
@@ -241,190 +461,124 @@ fn simple_config(table: &toml::Table, tool: &str, global: bool) -> bool {
     true
 }
 
-pub(crate) fn snapshot(command: &str, mise: &Path, root: &Path) -> Option<Inputs> {
-    let cwd = env::current_dir().ok()?;
-    let home = path("USERPROFILE").or_else(|| path("HOME"))?;
-    let config = path("MISE_CONFIG_DIR").unwrap_or_else(|| {
-        path("XDG_CONFIG_HOME")
-            .unwrap_or_else(|| home.join(".config"))
-            .join("mise")
+// The per-command inventory stores package IDs and *relative* bin templates.
+// It is produced during reshim. It never contains an active project version.
+fn inventory(name: &str, root: &Path) -> Option<(String, Option<String>)> {
+    let file = path("LOCALAPPDATA")?.join("mise-shim/commands.tsv");
+    let Some(text) = read(&file)? else {
+        return Some((name.into(), None));
+    };
+    let mut lines = text.lines();
+    if !Path::new(lines.next()?).eq(root) {
+        return Some((name.into(), None));
+    }
+    let mut entries = lines.filter_map(|line| {
+        let (cmd, tail) = line.split_once('\t')?;
+        if !cmd.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        tail.split_once('\t')
     });
-    let state = path("MISE_STATE_DIR").unwrap_or_else(|| {
-        path("XDG_STATE_HOME")
-            .unwrap_or_else(|| home.join(".local/state"))
-            .join("mise")
-    });
-    let system = path("MISE_SYSTEM_CONFIG_DIR")
-        .or_else(|| path("MISE_SYSTEM_DIR"))
-        .unwrap_or_else(|| cwd.ancestors().last().unwrap_or(&cwd).join("etc/mise"));
-    let local = path("LOCALAPPDATA")?;
-    if ![&config, &home, &state, &system, &local, root]
-        .iter()
-        .all(|p| p.is_absolute())
-    {
+    let Some((package, relative)) = entries.next() else {
+        return Some((name.into(), None));
+    };
+    if entries.next().is_some() || !single_part(package) || package.starts_with('.') {
         return None;
     }
-    let mut hash = Fingerprint::default();
-    hash.add(command);
-    for dir in [&cwd, root, &config, &home, &state, &system, mise] {
-        hash.add(dir)
+    Some((package.into(), Some(relative.into())))
+}
+
+fn in_version(dir: &Path, name: &str, template: Option<&str>) -> Option<PathBuf> {
+    let exe = format!("{name}.exe");
+    let bins = dir.join(".mise-bins");
+    if bins.is_dir() {
+        let bin = bins.join(&exe);
+        return bin.is_file().then_some(bin);
     }
-    // Hash only, never serialize the environment or config into the cache.
-    let mut vars: Vec<_> = env::vars_os()
-        .filter_map(|(k, v)| {
-            let k = k.to_str()?.to_ascii_uppercase();
-            (k.starts_with("MISE_")
-                || k.starts_with("ASDF_")
-                || k.starts_with("XDG_")
-                || matches!(k.as_str(), "HOME" | "PATH" | "PATHEXT" | "CI"))
-            .then_some((k, v))
-        })
-        .collect();
-    vars.sort();
-    for (name, value) in vars {
-        match name.as_str() {
-            "MISE_SHIM_DEBUG" | "MISE_SHIM_EXCLUDE" => continue,
-            "MISE_NO_CONFIG"
-            | "MISE_OVERRIDE_CONFIG_FILENAMES"
-            | "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES"
-            | "MISE_DEFAULT_CONFIG_FILENAME"
-            | "MISE_DEFAULT_TOOL_VERSIONS_FILENAME"
-            | "MISE_ENV_FILE"
-            | "MISE_CONFIG_ROOT"
-            | "MISE_FROZEN"
-            | "MISE_PARANOID"
-            | "MISE_SHIM_LOOKUP" => return None,
-            _ => {}
-        }
-        hash.add(name);
-        hash.add(value);
-    }
-    let cache = local
-        .join("mise-shim/v2")
-        .join(format!("{}.txt", hash.finish()));
-    let mut suffixes = vec![String::new(), ".local".into(), ".override".into()];
-    let environments = env::var("MISE_ENV")
-        .or_else(|_| env::var("MISE_PROFILE"))
-        .or_else(|_| env::var("MISE_ENVIRONMENT"))
-        .unwrap_or_default();
-    for name in ["windows", "windows-x64", "windows-arm64"]
-        .into_iter()
-        .chain(environments.split(',').filter(|s| !s.is_empty()))
-    {
-        if !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    if let Some(template) = template {
+        let resolved = dir.canonicalize().ok()?;
+        let relative = template.replace("{version}", resolved.file_name()?.to_str()?);
+        let rel = Path::new(&relative);
+        if !rel
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+            || !rel.file_name()?.eq_ignore_ascii_case(exe.as_str())
         {
             return None;
         }
-        suffixes.extend([
-            format!(".{name}"),
-            format!(".{name}.local"),
-            format!(".{name}.override"),
-        ]);
-    }
-    let mut scan = Discovery {
-        hash: Fingerprint::default(),
-        configs: Vec::new(),
-        suffixes,
-        globals: Vec::new(),
-    };
-    scan.global(
-        path("MISE_GLOBAL_CONFIG_FILE").or_else(|| path("MISE_CONFIG_FILE")),
-        &config,
-    )?;
-    scan.global(path("MISE_SYSTEM_CONFIG_FILE"), &system)?;
-    scan.file(&home.join(".tool-versions"), false, true)?;
-    let ceilings: Vec<_> =
-        env::split_paths(&env::var_os("MISE_CEILING_PATHS").unwrap_or_default()).collect();
-    for dir in cwd.ancestors() {
-        if ceilings.iter().any(|ceiling| ceiling == dir) {
-            break;
+        let entry = dir.join(rel);
+        if entry.is_file() {
+            return Some(entry);
         }
-        scan.project(dir)?;
     }
-    for file in [
-        mise,
-        root,
-        &root.join(".mise-installs.toml"),
-        &state.join("trusted-configs"),
-        &state.join("ignored-configs"),
-        &state.join("incomplete-installs"),
-    ] {
-        scan.hash.stamp(file)?;
-    }
-    Some(Inputs {
-        cache,
-        digest: scan.hash.finish(),
-        configs: scan.configs,
-    })
+    // Newly installed tools and older versions may have a simpler layout.
+    let mut paths = [dir.join(&exe), dir.join("bin").join(&exe)]
+        .into_iter()
+        .filter(|p| p.is_file());
+    let first = paths.next()?;
+    paths.next().is_none().then_some(first)
 }
+
+pub(crate) fn resolve(name: &str, root: &Path) -> Option<PathBuf> {
+    if !single_part(name) {
+        return None;
+    }
+    let (package, template) = inventory(name, root)?;
+    let layers = Layers::load(&env::current_dir().ok()?)?;
+    let (provider, version) = layers.selection(name, &package, root)?;
+    let dir = root.join(&provider).join(&version);
+    let rel = if provider == package {
+        template.as_deref()
+    } else {
+        None
+    };
+    in_version(&dir, name, rel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn defer_dynamic_versions_or_custom_environments_to_mise() {
+    fn refuse_dynamic_or_untrusted() {
         for text in [
-            r#"[tools]
-fd = "{{ env.TAG }}""#,
-            r#"[wrappers.fd]
-command = "other""#,
-            r#"[env]
-_.path = ["tools"]"#,
-            r#"[env]
-FD_OPTIONS = "./opts""#,
-            "[tools",
-            r#"[tools]
-fd = "path:../my-fd""#,
+            "[wrappers.fd]\ncommand='other'",
+            "[tools]\nfd='{{ env.TAG }}'",
+            "[env]\nFD_CUSTOM='yes'",
+            "[env]\n_.path=['bin']",
+            "[tools]\nfd='path:abc'",
         ] {
-            assert!(
-                !text
-                    .parse::<toml::Table>()
-                    .is_ok_and(|config| simple_config(&config, "fd", false)),
-                "{text}"
-            );
+            assert!(!simple_config(&text.parse().unwrap(), "fd", false));
         }
-        assert!(simple_config(
-            &"[tools]\nfd={version='10.5'}".parse().unwrap(),
-            "fd",
-            false
-        ));
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("mise.toml"), "[tools]\nfd='1'").unwrap();
+        let mut layers = Layers::default();
+        assert!(layers.dir(tmp.path(), false).is_none());
+        layers.trusted.push(tmp.path().to_owned());
+        assert!(layers.dir(tmp.path(), false).is_some());
+        fs::write(tmp.path().join("mise.lock"), "").unwrap();
+        assert!(layers.dir(tmp.path(), false).is_none());
     }
-
     #[test]
-    fn detect_new_edited_and_removed_parent_configs_and_locks() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        let fingerprint = || {
-            let mut scan = Discovery {
-                hash: Fingerprint::default(),
-                configs: Vec::new(),
-                suffixes: vec![String::new(), ".local".into(), ".test".into()],
-                globals: Vec::new(),
-            };
-            scan.project(dir).unwrap();
-            scan.hash.finish()
-        };
-        let empty = fingerprint();
-        for path in [
-            "mise.toml",
-            ".mise.local.toml",
-            "mise.test.toml",
-            ".config/mise/config.toml",
-            ".tool-versions",
-            "mise.lock",
-            ".nvmrc",
-        ] {
-            let file = dir.join(path);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(&file, "[tools]\nfd='1'").unwrap();
-            let first = fingerprint();
-            assert_ne!(first, empty, "{path}");
-            fs::write(&file, "[tools]\nfd='2'").unwrap();
-            assert_ne!(fingerprint(), first, "{path}");
-            fs::remove_file(file).unwrap();
-            assert_eq!(fingerprint(), empty, "{path}");
+    fn prevent_traversal() {
+        for s in ["", "..", ".", r"..\bin", "x/y", "C:evil", "foo."] {
+            assert!(!single_part(s))
         }
+        assert!(single_part("llvmorg-23.1.7"));
+    }
+    #[test]
+    fn archive_version_is_selected_at_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("pkg-1.2.3-win64/example.exe");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, "").unwrap();
+        let parent = temp.path().join("1.2.3");
+        fs::create_dir_all(parent.join("pkg-1.2.3-win64")).unwrap();
+        let target = parent.join("pkg-1.2.3-win64/example.exe");
+        fs::copy(&bin, &target).unwrap();
+        assert_eq!(
+            in_version(&parent, "example", Some("pkg-{version}-win64/example.exe")),
+            Some(target)
+        );
+        assert!(in_version(&parent, "example", Some("../pkg-1.2.3-win64/example.exe")).is_none());
     }
 }
